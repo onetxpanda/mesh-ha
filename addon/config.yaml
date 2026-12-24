@@ -1,6 +1,6 @@
 name: "MeshCore Gateway"
 description: "MeshCore LoRa companion radio gateway with web UI, live mesh map, chat, and role-based command execution."
-version: "0.1.1"
+version: "0.1.2"
 slug: "meshcore_gateway"
 init: false
 arch:

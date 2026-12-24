@@ -344,6 +344,7 @@ class MeshCoreTransport(BaseMeshTransport):
         self._channels: dict[int, str] = {0: "Public"}
         self._battery_mv: int | None = None
         self._reconnect_task: asyncio.Task | None = None
+        self._disconnect_task: asyncio.Task | None = None
         self._stats_task: asyncio.Task | None = None
         self._watchdog_task: asyncio.Task | None = None
         self._consecutive_health_failures: int = 0
@@ -477,10 +478,11 @@ class MeshCoreTransport(BaseMeshTransport):
 
     async def disconnect(self) -> None:
         self._closing = True
+        current = asyncio.current_task()
         tasks = []
-        for task_attr in ("_reconnect_task", "_stats_task", "_watchdog_task"):
+        for task_attr in ("_reconnect_task", "_disconnect_task", "_stats_task", "_watchdog_task"):
             t = getattr(self, task_attr, None)
-            if t and not t.done():
+            if t and not t.done() and t is not current:
                 t.cancel()
                 tasks.append(t)
             setattr(self, task_attr, None)
@@ -605,6 +607,8 @@ class MeshCoreTransport(BaseMeshTransport):
         await self._emit_status()
 
     async def _mark_disconnected(self, reason: str) -> None:
+        if self._closing:
+            return
         was_connected = self._connected or self._mc is not None
         if not was_connected:
             return
@@ -615,13 +619,20 @@ class MeshCoreTransport(BaseMeshTransport):
         self._last_error = reason
         await self._cleanup_mc()
         await self._emit_status()
-        self.start_reconnect_loop()
+        if not self._closing:
+            self.start_reconnect_loop()
 
     async def _handle_disconnected(self, event: Any) -> None:
+        if self._closing:
+            return
         payload = getattr(event, "payload", None)
         detail = payload.get("reason") if isinstance(payload, dict) else payload
         reason = f"Companion ({self.mode}) disconnected" + (f": {detail}" if detail else "")
-        await self._mark_disconnected(reason)
+        # Run disconnect cleanup outside meshcore's EventDispatcher._process_events() task;
+        # calling mc.disconnect() from inside that callback deadlocks/recurses when
+        # meshcore cancels and awaits its own dispatcher task.
+        if self._disconnect_task is None or self._disconnect_task.done():
+            self._disconnect_task = asyncio.create_task(self._mark_disconnected(reason))
 
     async def _supervisor_reconnect(self) -> None:
         delay = 5
@@ -1471,8 +1482,7 @@ class TransportManager:
         await self._cancel_startup_task()
         async with self._lock:
             was_connected = self.transport.is_connected
-            if was_connected:
-                await self.transport.disconnect()
+            await self.transport.disconnect()
             self._build_transport_unlocked(settings)
             await self._on_status_change(self.transport.get_status())
 

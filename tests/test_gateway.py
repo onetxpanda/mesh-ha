@@ -874,3 +874,90 @@ def test_alert_webhook_companion_controls_and_config_backup(client: TestClient):
 
     # Prune endpoint works
     assert client.post("/api/map/prune?days=30").status_code == 200
+
+
+def test_ble_disconnect_callback_does_not_deadlock_dispatcher_task():
+    """Regression: _handle_disconnected runs inside meshcore's EventDispatcher task,
+    so mc.disconnect() cancelling/awaiting that task must not self-cancel or wedge reconnect."""
+    import asyncio
+    from types import SimpleNamespace
+    from mesh_gateway.transport import MeshCoreTransport, TransportManager
+
+    async def _run():
+        statuses = []
+
+        async def _noop_msg(_m):
+            return None
+
+        async def _on_status(st):
+            statuses.append(st)
+
+        t = MeshCoreTransport(
+            mode="ble",
+            ble_address="E4:E3:B8:BE:F4:65",
+            on_message=_noop_msg,
+            on_status_change=_on_status,
+        )
+        t._connected = True
+
+        dispatcher_done = asyncio.Event()
+        disconnected_called = False
+
+        class FakeMC:
+            is_connected = True
+
+            def __init__(self):
+                self.dispatcher_task: asyncio.Task | None = None
+
+            def unsubscribe(self, _sub):
+                pass
+
+            async def stop_auto_message_fetching(self):
+                pass
+
+            async def disconnect(self):
+                nonlocal disconnected_called
+                disconnected_called = True
+                if self.dispatcher_task is not None and not self.dispatcher_task.done():
+                    self.dispatcher_task.cancel()
+                    try:
+                        await self.dispatcher_task
+                    except asyncio.CancelledError:
+                        pass
+
+        mc = FakeMC()
+        t._mc = mc
+
+        async def _process_events():
+            await t._handle_disconnected(SimpleNamespace(payload={"reason": "ble_disconnect"}))
+            # Stay alive in event loop like meshcore's EventDispatcher._process_events()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                dispatcher_done.set()
+
+        mc.dispatcher_task = asyncio.create_task(_process_events())
+        await asyncio.wait_for(dispatcher_done.wait(), timeout=2.0)
+        assert t._disconnect_task is not None
+        await asyncio.wait_for(t._disconnect_task, timeout=2.0)
+
+        assert disconnected_called is True
+        assert t._connected is False
+        assert t._mc is None
+        assert t._reconnect_task is not None and not t._reconnect_task.done()
+        assert statuses and statuses[-1]["connected"] is False
+
+        # Clean up reconnect loop
+        await t.disconnect()
+
+        # Also verify TransportManager.apply_settings cleans up a disconnected transport's reconnect loop
+        mgr = TransportManager(on_message=_noop_msg, on_status_change=_on_status)
+        old_t = mgr.transport
+        assert isinstance(old_t, MeshCoreTransport)
+        old_t.start_reconnect_loop()
+        old_task = old_t._reconnect_task
+        assert old_task is not None and not old_task.done()
+        await mgr.apply_settings({"transport_mode": "ble", "ble_address": "E4:E3:B8:BE:F4:65"}, connect_now=False)
+        assert old_task.done()
+
+    asyncio.run(_run())
