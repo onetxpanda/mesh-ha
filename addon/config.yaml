@@ -1,0 +1,43 @@
+name: "MeshCore Gateway"
+description: "MeshCore LoRa companion radio gateway with web UI, live mesh map, chat, and role-based command execution."
+version: "0.1.0"
+slug: "meshcore_gateway"
+init: false
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+
+ingress: true
+ingress_port: 8830
+panel_icon: mdi:radio-tower
+panel_title: "MeshCore"
+
+ports:
+  8830/tcp: 8830
+ports_description:
+  8830/tcp: "Web UI and API port (used by the MeshCore Gateway integration or external reverse proxy)"
+
+homeassistant_api: true
+uart: true
+host_dbus: true
+
+map:
+  - addon_config:rw
+
+options:
+  transport_mode: "ble"
+  ble_address: ""
+  serial_port: ""
+  tcp_host: ""
+  tcp_port: 5000
+  auto_connect: true
+
+schema:
+  transport_mode: list(ble|serial|tcp)
+  ble_address: str?
+  serial_port: str?
+  tcp_host: str?
+  tcp_port: int?
+  auto_connect: bool

@@ -1,0 +1,14 @@
+.git
+.venv
+.pytest_cache
+__pycache__
+data
+deploy
+mesh.env
+*.env
+*.db
+*.db-*
+frontend/node_modules
+frontend/dist
+plugins/*
+!plugins/example_plugins.py

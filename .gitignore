@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Node / Frontend build artifacts
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Runtime state, secrets & local host deployment
+data/
+*.db
+*.db-shm
+*.db-wal
+*.env
+.env*
+deploy/
+
+# Keep only example plugins in git; local user plugins live in runtime config
+plugins/*
+!plugins/example_plugins.py
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

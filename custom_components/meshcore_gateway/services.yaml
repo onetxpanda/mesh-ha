@@ -1,0 +1,117 @@
+send_message:
+  name: Send direct message
+  description: Send a direct LoRa message to a MeshCore contact by name or public key.
+  fields:
+    destination:
+      name: Destination
+      description: Contact/client name or hex public key (prefix or 64-char).
+      required: true
+      selector:
+        text:
+    message:
+      name: Message
+      description: Text message to send.
+      required: true
+      selector:
+        text:
+          multiline: true
+
+send_channel_message:
+  name: Send channel message
+  description: Send a message to a MeshCore channel.
+  fields:
+    channel_idx:
+      name: Channel index
+      description: Channel slot index (0 = Public).
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 31
+          mode: box
+    message:
+      name: Message
+      description: Text message to send.
+      required: true
+      selector:
+        text:
+          multiline: true
+
+send_alert:
+  name: Send alert
+  description: Send a LoRa alert to an RBAC role, specific client, or channel.
+  fields:
+    title:
+      name: Title
+      description: Optional short prefix bracketed before the message.
+      selector:
+        text:
+    message:
+      name: Message
+      description: Alert message text.
+      required: true
+      selector:
+        text:
+          multiline: true
+    role:
+      name: Role
+      description: Target RBAC role name (e.g. admin).
+      selector:
+        text:
+    destination:
+      name: Destination
+      description: Optional single recipient name or public key.
+      selector:
+        text:
+    channel_idx:
+      name: Channel index
+      description: Optional channel slot index.
+      selector:
+        number:
+          min: 0
+          max: 31
+          mode: box
+
+send_advert:
+  name: Send advert
+  description: Broadcast a node advertisement (zero-hop by default).
+  fields:
+    flood:
+      name: Flood mesh
+      description: If enabled, rebroadcast across repeaters. Leave off for local zero-hop.
+      default: false
+      selector:
+        boolean:
+
+trace_path:
+  name: Trace path
+  description: Send a silent MeshCore trace/echo packet along a repeater path.
+  fields:
+    path:
+      name: Path hex
+      description: Comma-separated or concatenated hop hex prefixes (blank for direct).
+      default: ""
+      selector:
+        text:
+
+request_status:
+  name: Request node status
+  description: Poll remote status from a repeater or room server.
+  fields:
+    key:
+      name: Node name or key
+      description: Contact name or hex public key prefix.
+      required: true
+      selector:
+        text:
+
+request_telemetry:
+  name: Request node telemetry
+  description: Poll CayenneLPP telemetry from a repeater, sensor, or room server.
+  fields:
+    key:
+      name: Node name or key
+      description: Contact name or hex public key prefix.
+      required: true
+      selector:
+        text:

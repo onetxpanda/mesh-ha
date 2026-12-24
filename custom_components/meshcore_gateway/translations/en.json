@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to MeshCore Gateway",
+        "description": "Enter the URL of your MeshCore Gateway add-on or server.",
+        "data": {
+          "url": "Gateway URL",
+          "alert_token": "Alert Webhook Token (optional)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to MeshCore Gateway at that URL.",
+      "unknown": "Unexpected error while connecting."
+    },
+    "abort": {
+      "already_configured": "This MeshCore Gateway is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "MeshCore Gateway Options",
+        "description": "Select contacts or repeaters to expose as Home Assistant devices and sensors.",
+        "data": {
+          "tracked_nodes": "Tracked nodes & repeaters",
+          "fire_rf_events": "Fire Home Assistant events on raw RF packets"
+        }
+      }
+    }
+  },
+  "issues": {
+    "radio_disconnected": {
+      "title": "MeshCore companion radio disconnected",
+      "description": "The MeshCore Gateway at {url} is currently disconnected from its companion radio. Check BLE/USB connectivity in the MeshCore panel."
+    }
+  }
+}
