@@ -14,11 +14,6 @@ ingress_port: 8830
 panel_icon: mdi:radio-tower
 panel_title: "MeshCore"
 
-ports:
-  8830/tcp: 8830
-ports_description:
-  8830/tcp: "Web UI and API port (used by the MeshCore Gateway integration or external reverse proxy)"
-
 homeassistant_api: true
 uart: true
 host_dbus: true
@@ -27,9 +22,9 @@ map:
   - addon_config:rw
 
 options:
-  transport_mode: "ble"
-  ble_address: ""
+  transport_mode: "serial"
   serial_port: ""
+  ble_address: ""
   tcp_host: ""
   tcp_port: 5000
   auto_connect: true

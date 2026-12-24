@@ -7,7 +7,7 @@ Home Assistant add-on and custom integration for a MeshCore LoRa companion radio
 1. In Home Assistant, go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories**.
 2. Add `https://github.com/onetxpanda/mesh-ha`.
 3. Install **MeshCore Gateway**, configure your initial transport options if desired, and start the add-on.
-4. Open the **MeshCore** panel in the Home Assistant sidebar (Ingress) or connect directly on port `8830`.
+4. Open the **MeshCore** panel in the Home Assistant sidebar (Ingress).
 
 Persistent state (`mesh.db`) and custom Python plugins (`plugins/`) are stored in the add-on config directory (`/addon_configs/<slug>/`).
 
@@ -16,7 +16,7 @@ Persistent state (`mesh.db`) and custom Python plugins (`plugins/`) are stored i
 1. Add `https://github.com/onetxpanda/mesh-ha` as a custom repository in HACS (category: **Integration**), or copy `custom_components/meshcore_gateway` into `/config/custom_components/meshcore_gateway`.
 2. Restart Home Assistant.
 3. Go to **Settings → Devices & Services → Add Integration → MeshCore Gateway**.
-4. Enter the add-on URL (for example `http://<addon-hostname>:8830` or `http://<ha-host>:8830`).
+4. Enter the add-on's internal Supervisor URL (for example `http://<addon-hostname>:8830`, shown on the add-on info page).
 
 ## Features
 
