@@ -183,6 +183,47 @@ async def scan_ble_devices(timeout: float = 5.0, include_all: bool = False) -> l
     return devices
 
 
+async def forget_ble_bond(address: str) -> dict[str, Any]:
+    """Remove a cached BlueZ BLE bond/device entry so a reflashed radio can pair fresh."""
+    import re
+    import shutil
+
+    cleaned = address.strip().upper().replace("-", ":")
+    if not re.match(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$", cleaned):
+        raise ValueError("Invalid BLE MAC address (expected AA:BB:CC:DD:EE:FF)")
+
+    btctl = shutil.which("bluetoothctl")
+    if not btctl:
+        raise RuntimeError("bluetoothctl is not available on this host")
+
+    proc = await asyncio.create_subprocess_exec(
+        btctl,
+        "remove",
+        cleaned,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.communicate()
+        raise RuntimeError(f"bluetoothctl remove {cleaned} timed out")
+
+    output = (
+        (stdout_b or b"").decode("utf-8", "ignore") + "\n" + (stderr_b or b"").decode("utf-8", "ignore")
+    ).strip()
+    not_found = "not available" in output.lower()
+    if proc.returncode != 0 and not not_found:
+        raise RuntimeError(f"Failed removing BLE bond {cleaned}: {output or f'exit {proc.returncode}'}")
+    return {
+        "ok": True,
+        "address": cleaned,
+        "removed": not not_found,
+        "output": output or ("Already removed" if not_found else "Removed"),
+    }
+
+
 class BaseMeshTransport:
     mode: str = "base"
 

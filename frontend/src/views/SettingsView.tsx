@@ -1000,6 +1000,38 @@ export function SettingsView() {
                       <Switch checked={bleClearPin} onChange={setBleClearPin} />
                     </SettingRow>
                   )}
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="text-xs text-slate-400">
+                      Reflashed radio or changed PIN? Clear BlueZ&apos;s cached pairing first.
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      disabled={radioBusy === 'ble_forget' || !(bleAddress.trim() || settings?.ble_address)}
+                      onClick={() =>
+                        void runRadioTool('ble_forget', async () => {
+                          const target = bleAddress.trim() || settings?.ble_address || ''
+                          const res = await api<{ address: string; removed: boolean }>('/api/radio/ble-forget', {
+                            method: 'POST',
+                            body: JSON.stringify({ address: target }),
+                          })
+                          toast(
+                            res.removed
+                              ? `Removed cached BLE bond for ${res.address} — tap Connect to pair fresh`
+                              : `No cached BLE bond found for ${res.address}`
+                          )
+                          await refreshAll()
+                        })
+                      }
+                    >
+                      {radioBusy === 'ble_forget' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}{' '}
+                      Forget BLE Bond
+                    </Button>
+                  </div>
                 </SettingGroup>
               )}
 

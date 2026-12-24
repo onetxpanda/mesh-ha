@@ -54,7 +54,7 @@ from mesh_gateway.models import (
 )
 from mesh_gateway.plugins import PluginManager
 from mesh_gateway.traffic import TrafficPolicyError
-from mesh_gateway.transport import list_serial_ports, scan_ble_devices
+from mesh_gateway.transport import forget_ble_bond, list_serial_ports, scan_ble_devices
 
 logger = logging.getLogger(__name__)
 FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
@@ -246,6 +246,31 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             return {"devices": devices, "filtered_meshcore_only": not include_all}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"BLE scan failed: {exc}") from exc
+
+    @app.post("/api/radio/ble-forget")
+    async def radio_ble_forget(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        req_addr = str((body or {}).get("address") or "").strip()
+        target_addr = req_addr or str(db.get_settings().get("ble_address") or "").strip()
+        if not target_addr:
+            raise HTTPException(status_code=400, detail="No BLE address provided or saved in settings")
+        try:
+            if dispatcher.transport_manager.transport.mode == "ble":
+                await dispatcher.transport_manager.disconnect()
+            res = await forget_ble_bond(target_addr)
+            log_entry = db.add_audit_log(
+                direction="outbound",
+                sender_key="radio_ble_forget",
+                sender_name=target_addr,
+                raw_text=f"Removed BlueZ BLE bond for {target_addr}",
+                status="ok",
+                meta={"removed": res.get("removed")},
+            )
+            await dispatcher.events.publish("log", log_entry)
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/radio/contacts")
     async def radio_contacts(refresh: bool = False) -> dict[str, Any]:
