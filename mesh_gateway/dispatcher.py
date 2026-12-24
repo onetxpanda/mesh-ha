@@ -282,7 +282,7 @@ class CommandDispatcher:
                     and tr.get("src_hash")
                     and pkt.dst_hash == tr["dst_hash"]
                     and pkt.src_hash == tr["src_hash"]
-                    and (now_mono - tr["created_mono"]) <= 30.0
+                    and (now_mono - tr["created_mono"]) <= 60.0
                 ):
                     matched = tr
                     break

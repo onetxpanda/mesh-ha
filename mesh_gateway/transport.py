@@ -972,11 +972,17 @@ class MeshCoreTransport(BaseMeshTransport):
         dst: Any = self._mc.get_contact_by_key_prefix(key[:12]) or key
 
         if use_retry:
+            flood_after = (
+                max(1, max_attempts - max_flood_attempts)
+                if max_flood_attempts > 0 and max_attempts > 1
+                else max_attempts
+            )
             res = await self._mc.commands.send_msg_with_retry(
                 dst,
                 text,
                 max_attempts=max_attempts,
                 max_flood_attempts=max_flood_attempts,
+                flood_after=flood_after,
             )
             acked = res is not None and res.type != EventType.ERROR
             if res is None:

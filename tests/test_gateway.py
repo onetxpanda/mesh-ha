@@ -1109,3 +1109,40 @@ def test_outbound_channel_and_dm_flood_repeat_tracking(tmp_path):
         db.close()
 
     asyncio.run(_run())
+
+
+def test_send_message_sets_flood_after_for_retry_fallback():
+    """Verify send_msg_with_retry receives flood_after < max_attempts so direct DMs fall back to flood."""
+    import asyncio
+    from types import SimpleNamespace
+    from mesh_gateway.transport import MeshCoreTransport
+
+    async def _run():
+        calls = []
+
+        class FakeCommands:
+            async def send_msg_with_retry(self, dst, text, **kwargs):
+                calls.append(kwargs)
+                return SimpleNamespace(type="ACK", payload={})
+
+        class FakeMC:
+            is_connected = True
+            commands = FakeCommands()
+
+            def get_contact_by_key_prefix(self, _p):
+                return {"public_key": "3d1c" + "aa" * 30}
+
+        async def _noop(_x):
+            return None
+
+        t = MeshCoreTransport(mode="ble", ble_address="E4:E3:B8:BE:F4:65", on_message=_noop)
+        t._connected = True
+        t._mc = FakeMC()
+
+        await t.send_message("3d1c" + "aa" * 30, "hi", use_retry=True, max_attempts=2, max_flood_attempts=1)
+        await t.send_message("3d1c" + "aa" * 30, "hi", use_retry=True, max_attempts=3, max_flood_attempts=1)
+        await t.send_message("3d1c" + "aa" * 30, "hi", use_retry=True, max_attempts=2, max_flood_attempts=0)
+
+        assert [c["flood_after"] for c in calls] == [1, 2, 2]
+
+    asyncio.run(_run())
