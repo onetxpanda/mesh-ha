@@ -145,6 +145,9 @@ class MeshCoreGatewayApi:
     async def sync_clock(self) -> dict[str, Any]:
         return await self._request("POST", "/api/radio/sync-clock", timeout=15.0)
 
+    async def reboot_radio(self) -> dict[str, Any]:
+        return await self._request("POST", "/api/radio/reboot", timeout=15.0)
+
     async def trace_path(self, path: str = "") -> dict[str, Any]:
         return await self._request(
             "POST",

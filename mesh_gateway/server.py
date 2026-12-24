@@ -411,6 +411,23 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/radio/reboot")
+    async def radio_reboot() -> dict[str, Any]:
+        try:
+            self_name = (dispatcher.transport_manager.get_status().get("self_info") or {}).get("name") or "Companion"
+            res = await dispatcher.transport_manager.transport.reboot_device()
+            log_entry = db.add_audit_log(
+                direction="outbound",
+                sender_key="radio_reboot",
+                sender_name=str(self_name),
+                raw_text="Reboot companion radio",
+                status="ok",
+            )
+            await dispatcher.events.publish("log", log_entry)
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/radio/contact-uri")
     async def radio_contact_uri(key: str | None = Query(default=None)) -> dict[str, Any]:
         try:

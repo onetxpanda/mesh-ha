@@ -248,6 +248,9 @@ class BaseMeshTransport:
     async def set_device_pin(self, pin: int) -> dict[str, Any]:
         raise NotImplementedError
 
+    async def reboot_device(self) -> dict[str, Any]:
+        raise NotImplementedError
+
     async def set_radio_params(
         self,
         *,
@@ -586,11 +589,11 @@ class MeshCoreTransport(BaseMeshTransport):
                 pass
         self._subs = []
         try:
-            await mc.stop_auto_message_fetching()
+            await asyncio.wait_for(mc.stop_auto_message_fetching(), timeout=2.0)
         except Exception:
             pass
         try:
-            await mc.disconnect()
+            await asyncio.wait_for(mc.disconnect(), timeout=3.0)
         except Exception:
             pass
 
@@ -1056,6 +1059,24 @@ class MeshCoreTransport(BaseMeshTransport):
         if res.type == EventType.ERROR:
             raise RuntimeError(f"Failed setting device PIN: {res.payload}")
         return {"ok": True, "dynamic": pin == 0}
+
+    async def reboot_device(self) -> dict[str, Any]:
+        from meshcore import EventType
+
+        if not self._mc or not self._connected:
+            raise RuntimeError("MeshCore companion radio is not connected")
+        try:
+            res = await asyncio.wait_for(self._mc.commands.reboot(), timeout=4.0)
+            if res is not None and res.type == EventType.ERROR:
+                raise RuntimeError(f"Reboot failed: {res.payload}")
+        except asyncio.TimeoutError:
+            # Companion often drops BLE/USB immediately on reboot before sending OK
+            pass
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            logger.info("Companion link dropped during reboot (expected): %s", exc)
+        return {"ok": True}
 
     async def set_radio_params(
         self,

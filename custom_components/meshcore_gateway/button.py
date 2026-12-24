@@ -21,6 +21,7 @@ async def async_setup_entry(
     entities: list[ButtonEntity] = [
         MeshCoreSyncClockButton(coordinator),
         MeshCoreZeroHopAdvertButton(coordinator),
+        MeshCoreRebootRadioButton(coordinator),
     ]
 
     for prefix in coordinator.tracked_node_prefixes():
@@ -72,6 +73,27 @@ class MeshCoreZeroHopAdvertButton(
 
     async def async_press(self) -> None:
         await self.coordinator.api.send_advert(flood=False)
+
+
+class MeshCoreRebootRadioButton(
+    CoordinatorEntity[MeshCoreGatewayCoordinator], ButtonEntity
+):
+    """Reboot the companion radio (applies flash changes such as BLE PIN)."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Reboot Radio"
+    _attr_icon = "mdi:restart"
+
+    def __init__(self, coordinator: MeshCoreGatewayCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.companion_identifier}_reboot_radio"
+
+    @property
+    def device_info(self):
+        return self.coordinator.companion_device_info
+
+    async def async_press(self) -> None:
+        await self.coordinator.api.reboot_radio()
 
 
 class MeshCorePollStatusButton(

@@ -144,6 +144,7 @@ export function SettingsView() {
   const [syncGatewayPin, setSyncGatewayPin] = useState(true)
   const [radioBusy, setRadioBusy] = useState<string | null>(null)
   const [confirmFloodArmed, setConfirmFloodArmed] = useState(false)
+  const [confirmRebootArmed, setConfirmRebootArmed] = useState(false)
   const [qrModal, setQrModal] = useState<{
     open: boolean
     loading: boolean
@@ -268,7 +269,10 @@ export function SettingsView() {
   ])
 
   useEffect(() => {
-    if (section !== 'radio' || !detailOpen) setConfirmFloodArmed(false)
+    if (section !== 'radio' || !detailOpen) {
+      setConfirmFloodArmed(false)
+      setConfirmRebootArmed(false)
+    }
   }, [section, detailOpen])
 
   async function runRadioTool(key: string, fn: () => Promise<void>) {
@@ -353,8 +357,8 @@ export function SettingsView() {
       setNewDevicePin('')
       toast(
         pinNum === 0
-          ? 'Radio BLE PIN set to dynamic — re-pair BLE devices if needed'
-          : 'Radio BLE PIN updated — re-pair BLE devices if needed'
+          ? 'Radio BLE PIN set to dynamic — reboot radio below to apply'
+          : 'Radio BLE PIN saved to flash — reboot radio below to apply'
       )
       await refreshAll()
     })
@@ -1101,7 +1105,7 @@ export function SettingsView() {
                         placeholder="100000–999999 (or 0 = dynamic)"
                       />
                       <p className="text-[11px] text-slate-500">
-                        Writes directly to companion flash. Existing BLE bonds on Linux/iOS may need re-pairing on reconnect.
+                        Writes to companion flash — reboot the radio below for the new PIN to take effect (re-pair BLE if bonded).
                       </p>
                     </SettingField>
                     <SettingRow label="Sync gateway pairing PIN">
@@ -1148,12 +1152,32 @@ export function SettingsView() {
                       onClick={() => {
                         if (!confirmFloodArmed) {
                           setConfirmFloodArmed(true)
+                          setConfirmRebootArmed(false)
                           return
                         }
                         setConfirmFloodArmed(false)
                         void runRadioTool('adv1', async () => {
                           await api('/api/radio/advert?flood=true', { method: 'POST' })
                           toast('Sent flood advert')
+                        })
+                      }}
+                    />
+                    <ToolActionRow
+                      icon={<RotateCcw className="h-4 w-4 text-rose-400" />}
+                      label={confirmRebootArmed ? 'Tap again to reboot radio' : 'Reboot Radio'}
+                      detail={confirmRebootArmed ? 'Confirm' : 'Flash apply'}
+                      warn={confirmRebootArmed}
+                      disabled={radioBusy === 'reboot'}
+                      onClick={() => {
+                        if (!confirmRebootArmed) {
+                          setConfirmRebootArmed(true)
+                          setConfirmFloodArmed(false)
+                          return
+                        }
+                        setConfirmRebootArmed(false)
+                        void runRadioTool('reboot', async () => {
+                          await api('/api/radio/reboot', { method: 'POST' })
+                          toast('Reboot command sent — gateway will reconnect automatically')
                         })
                       }}
                     />

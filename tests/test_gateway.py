@@ -100,6 +100,10 @@ class _StubTransport(BaseMeshTransport):
         self._device_pin = pin
         return {"ok": True, "dynamic": pin == 0}
 
+    async def reboot_device(self) -> dict[str, Any]:
+        self._rebooted = True
+        return {"ok": True}
+
     async def set_radio_params(
         self,
         *,
@@ -848,6 +852,7 @@ def test_alert_webhook_companion_controls_and_config_backup(client: TestClient):
     # LoRa RF params update (valid US preset + out-of-range validation)
     assert client.put("/api/radio/params", json={"freq": 910.525, "bw": 62.5, "sf": 7, "cr": 5, "tx_power": 22}).status_code == 200
     assert client.put("/api/radio/params", json={"freq": 910.525, "bw": 62.5, "sf": 99, "cr": 5}).status_code == 422
+    assert client.post("/api/radio/reboot").status_code == 200
     assert client.put("/api/radio/channels/2", json={"name": "#alerts"}).status_code == 200
     assert client.delete("/api/radio/channels/2").status_code == 200
     assert client.post("/api/radio/contacts/deadbeefcafe/status").json()["status"]["bat"] == 4120
