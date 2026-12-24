@@ -170,6 +170,74 @@ class _StubTransport(BaseMeshTransport):
     async def trace_path(self, path_hex: str = "", timeout: float = 12.0) -> dict[str, Any]:
         return {"ok": True, "trace": {"hops": [path_hex]}}
 
+    async def export_radio_backup(self, include_private_key: bool = True) -> dict[str, Any]:
+        return {
+            "format": "meshcore_radio_backup",
+            "version": 1,
+            "exported_at": "2026-12-24T20:00:00+00:00",
+            "device": {
+                "firmware": "v1.19.0",
+                "model": "Heltec T114",
+                "public_key": "11" * 32,
+                "max_channels": 8,
+                "transport_mode": "serial",
+            },
+            "identity": {
+                "name": "Test-Gateway",
+                "adv_type": 1,
+                "adv_lat": 37.78,
+                "adv_lon": -122.41,
+                "private_key_hex": ("aa" * 64) if include_private_key else None,
+                "private_key_status": "ok" if include_private_key else "skipped",
+            },
+            "radio_params": {"freq": 910.525, "bw": 62.5, "sf": 7, "cr": 5, "tx_power": 22},
+            "other_params": {
+                "manual_add_contacts": 0,
+                "telemetry_mode_base": 2,
+                "telemetry_mode_loc": 0,
+                "telemetry_mode_env": 0,
+                "adv_loc_policy": 0,
+                "multi_acks": 1,
+            },
+            "ble_pin": None,
+            "channels": [
+                {"channel_idx": 0, "name": "Public", "secret_hex": "8b3387e9c5cdea6ac9e5edbaa115cd72"},
+                {"channel_idx": 1, "name": "#ops", "secret_hex": "11" * 16},
+            ],
+            "contacts": list(self._contacts),
+            "warnings": [],
+        }
+
+    async def restore_radio_backup(
+        self,
+        backup: dict[str, Any],
+        *,
+        restore_private_key: bool = True,
+        restore_identity: bool = True,
+        restore_radio_params: bool = True,
+        restore_other_params: bool = True,
+        restore_pin: bool = False,
+        restore_channels: bool = True,
+        restore_contacts: bool = True,
+        reset_contact_paths: bool = False,
+        sync_clock: bool = True,
+    ) -> dict[str, Any]:
+        self._restored_backup = backup
+        restored_pin = int(backup["ble_pin"]) if (restore_pin and backup.get("ble_pin")) else None
+        return {
+            "ok": True,
+            "applied": ["private_key", "identity", "radio_params", "channels", "contacts"],
+            "skipped": [],
+            "counts": {
+                "channels": len(backup.get("channels") or []) if restore_channels else 0,
+                "contacts": len(backup.get("contacts") or []) if restore_contacts else 0,
+            },
+            "errors": [],
+            "reboot_recommended": bool(restore_private_key or restored_pin is not None),
+            "restored_pin": restored_pin,
+            "radio": self.get_status(),
+        }
+
     def get_status(self) -> dict[str, Any]:
         return {
             "mode": "serial",
@@ -1146,3 +1214,215 @@ def test_send_message_sets_flood_after_for_retry_fallback():
         assert [c["flood_after"] for c in calls] == [1, 2, 2]
 
     asyncio.run(_run())
+
+
+def test_radio_backup_and_restore_roundtrip():
+    """Verify MeshCoreTransport exports and restores private key, params, channels, PIN, and contacts."""
+    import asyncio
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from mesh_gateway.transport import MeshCoreTransport
+
+    class FakeEventType:
+        OK = "OK"
+        ERROR = "ERROR"
+        PRIVATE_KEY = "PRIVATE_KEY"
+        DISABLED = "DISABLED"
+        CHANNEL_INFO = "CHANNEL_INFO"
+
+    fake_mod = ModuleType("meshcore")
+    fake_mod.EventType = FakeEventType  # type: ignore[attr-defined]
+    prev_mod = sys.modules.get("meshcore")
+    sys.modules["meshcore"] = fake_mod
+
+    try:
+        async def _run():
+            recorded: dict[str, Any] = {"channels": [], "contacts": [], "imported_pk": None, "pin": None}
+            pk_bytes = bytes(range(64))
+            pub_secret = bytes.fromhex("8b3387e9c5cdea6ac9e5edbaa115cd72")
+            priv_secret = bytes.fromhex("0123456789abcdef0123456789abcdef")
+
+            class FakeCommands:
+                async def send_appstart(self):
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def send_device_query(self):
+                    return SimpleNamespace(
+                        type=FakeEventType.OK,
+                        payload={"ver": "v1.19.0", "model": "Heltec T114", "max_channels": 8, "max_contacts": 100},
+                    )
+
+                async def export_private_key(self):
+                    return SimpleNamespace(type=FakeEventType.PRIVATE_KEY, payload={"private_key": pk_bytes})
+
+                async def import_private_key(self, key: bytes):
+                    recorded["imported_pk"] = key
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def get_channel(self, idx: int):
+                    if idx == 0:
+                        return SimpleNamespace(
+                            type=FakeEventType.CHANNEL_INFO,
+                            payload={"channel_idx": 0, "channel_name": "Public", "channel_secret": pub_secret},
+                        )
+                    if idx == 1:
+                        return SimpleNamespace(
+                            type=FakeEventType.CHANNEL_INFO,
+                            payload={"channel_idx": 1, "channel_name": "Home", "channel_secret": priv_secret},
+                        )
+                    return SimpleNamespace(
+                        type=FakeEventType.CHANNEL_INFO,
+                        payload={"channel_idx": idx, "channel_name": "", "channel_secret": b"\x00" * 16},
+                    )
+
+                async def set_channel(self, idx: int, name: str, secret: bytes | None):
+                    recorded["channels"].append((idx, name, secret.hex() if secret else None))
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def get_contacts(self):
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def add_contact(self, payload: dict[str, Any]):
+                    recorded["contacts"].append(payload)
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def set_name(self, name: str):
+                    recorded["name"] = name
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def set_coords(self, lat: float, lon: float):
+                    recorded["coords"] = (lat, lon)
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def set_radio(self, freq: float, bw: float, sf: int, cr: int):
+                    recorded["radio"] = (freq, bw, sf, cr)
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def set_tx_power(self, pwr: int):
+                    recorded["tx_power"] = pwr
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def set_other_params_from_infos(self, infos: dict[str, Any]):
+                    recorded["other_params"] = infos
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def set_devicepin(self, pin: int):
+                    recorded["pin"] = pin
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+                async def set_time(self, ts: int):
+                    recorded["time"] = ts
+                    return SimpleNamespace(type=FakeEventType.OK, payload={})
+
+            class FakeMC:
+                is_connected = True
+                commands = FakeCommands()
+                self_info = {
+                    "name": "twotxpanda",
+                    "public_key": "7ac1" + "22" * 30,
+                    "adv_type": 1,
+                    "adv_lat": 30.25,
+                    "adv_lon": -97.75,
+                    "radio_freq": 910.525,
+                    "radio_bw": 62.5,
+                    "radio_sf": 7,
+                    "radio_cr": 5,
+                    "tx_power": 22,
+                    "manual_add_contacts": 0,
+                    "telemetry_mode_base": 2,
+                    "telemetry_mode_loc": 0,
+                    "telemetry_mode_env": 0,
+                    "adv_loc_policy": 0,
+                    "multi_acks": 1,
+                }
+                contacts = {
+                    "3d1c" + "aa" * 30: {
+                        "public_key": "3d1c" + "aa" * 30,
+                        "adv_name": "onetxpanda",
+                        "type": 1,
+                        "flags": 1,
+                        "adv_lat": 30.26,
+                        "adv_lon": -97.74,
+                        "out_path": "b292",
+                        "out_path_len": 1,
+                        "out_path_hash_mode": 0,
+                        "last_advert": 1700000000,
+                    }
+                }
+
+            async def _noop(_x):
+                return None
+
+            t = MeshCoreTransport(mode="ble", ble_address="E4:E3:B8:BE:F4:65", on_message=_noop)
+            t._connected = True
+            t._mc = FakeMC()
+
+            backup = await t.export_radio_backup(include_private_key=True)
+            assert backup["format"] == "meshcore_radio_backup"
+            assert backup["identity"]["private_key_status"] == "ok"
+            assert backup["identity"]["private_key_hex"] == pk_bytes.hex()
+            assert len(backup["channels"]) == 2
+            assert backup["channels"][1]["secret_hex"] == priv_secret.hex()
+            assert len(backup["contacts"]) == 1
+            assert backup["contacts"][0]["adv_name"] == "onetxpanda"
+
+            backup["ble_pin"] = "536959"
+            res = await t.restore_radio_backup(backup, restore_pin=True, reset_contact_paths=True)
+            assert res["ok"] is True
+            assert res["reboot_recommended"] is True
+            assert res["counts"] == {"channels": 2, "contacts": 1}
+            assert recorded["imported_pk"] == pk_bytes
+            assert recorded["name"] == "twotxpanda"
+            assert recorded["coords"] == (30.25, -97.75)
+            assert recorded["radio"] == (910.525, 62.5, 7, 5)
+            assert recorded["tx_power"] == 22
+            assert recorded["pin"] == 536959
+            assert recorded["channels"] == [
+                (0, "Public", pub_secret.hex()),
+                (1, "Home", priv_secret.hex()),
+            ]
+            assert recorded["contacts"][0]["out_path_len"] == -1
+            assert recorded["contacts"][0]["out_path"] == ""
+
+        asyncio.run(_run())
+    finally:
+        if prev_mod is not None:
+            sys.modules["meshcore"] = prev_mod
+        else:
+            sys.modules.pop("meshcore", None)
+
+
+def test_radio_backup_and_restore_endpoints(client: TestClient):
+    # Save a gateway BLE PIN via /api/radio/pin so GET /api/radio/backup attaches it
+    r = client.put("/api/radio/pin", json={"pin": 536959, "sync_gateway_pin": True})
+    assert r.status_code == 200
+
+    res = client.get("/api/radio/backup?include_private_key=true")
+    assert res.status_code == 200
+    backup = res.json()
+    assert backup["format"] == "meshcore_radio_backup"
+    assert backup["identity"]["private_key_status"] == "ok"
+    assert len(backup["identity"]["private_key_hex"]) == 128
+    assert backup["ble_pin"] == "536959"
+    assert len(backup["channels"]) == 2
+    assert len(backup["contacts"]) >= 1
+
+    # Restore via POST /api/radio/restore (with PIN sync)
+    backup["ble_pin"] = "654321"
+    res2 = client.post(
+        "/api/radio/restore",
+        json={
+            "backup": backup,
+            "restore_private_key": True,
+            "restore_pin": True,
+            "sync_gateway_pin": True,
+            "restore_channels": True,
+            "restore_contacts": True,
+        },
+    )
+    assert res2.status_code == 200
+    body = res2.json()
+    assert body["ok"] is True
+    assert body["reboot_recommended"] is True
+    assert body["counts"] == {"channels": 2, "contacts": len(backup["contacts"])}
+    assert body["restored_pin"] == 654321

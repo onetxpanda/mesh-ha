@@ -319,3 +319,17 @@ class ConfigImportRequest(BaseModel):
     roles: list[dict[str, Any]] | None = None
     commands: list[dict[str, Any]] | None = None
     clients: list[dict[str, Any]] | None = None
+
+
+class RadioRestoreRequest(BaseModel):
+    backup: dict[str, Any]
+    restore_private_key: bool = True
+    restore_identity: bool = True
+    restore_radio_params: bool = True
+    restore_other_params: bool = True
+    restore_pin: bool = False
+    sync_gateway_pin: bool = True
+    restore_channels: bool = True
+    restore_contacts: bool = True
+    reset_contact_paths: bool = False
+    sync_clock: bool = True

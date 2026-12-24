@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Bell,
   Bluetooth,
   CheckCircle2,
@@ -91,6 +92,46 @@ function matchLoraPreset(freq: number, bw: number, sf: number, cr: number): stri
     (p) => Math.abs(p.freq - freq) < 0.002 && Math.abs(p.bw - bw) < 0.1 && p.sf === sf && p.cr === cr
   )
   return hit ? hit.id : 'custom'
+}
+
+interface RadioBackupPayload {
+  format?: string
+  version?: number
+  exported_at?: string
+  device?: {
+    firmware?: string
+    model?: string
+    public_key?: string
+    transport_mode?: string
+  }
+  identity?: {
+    name?: string
+    adv_lat?: number | null
+    adv_lon?: number | null
+    private_key_hex?: string | null
+    private_key_status?: string
+  }
+  radio_params?: {
+    freq?: number
+    bw?: number
+    sf?: number
+    cr?: number
+    tx_power?: number
+  }
+  other_params?: Record<string, unknown>
+  ble_pin?: string | number | null
+  channels?: { channel_idx: number; name?: string; secret_hex?: string }[]
+  contacts?: { public_key: string; adv_name?: string; type?: number }[]
+  warnings?: string[]
+}
+
+interface RadioRestoreResult {
+  ok: boolean
+  applied: string[]
+  skipped: string[]
+  counts: { channels: number; contacts: number }
+  errors: string[]
+  reboot_recommended?: boolean
 }
 
 export function SettingsView() {
@@ -198,6 +239,53 @@ export function SettingsView() {
   // Maintenance
   const [nodeRetention, setNodeRetention] = useState(30)
   const importRef = useRef<HTMLInputElement | null>(null)
+  const radioBackupRef = useRef<HTMLInputElement | null>(null)
+  const [radioBackupBusy, setRadioBackupBusy] = useState(false)
+  const [lastRadioBackup, setLastRadioBackup] = useState<{
+    filename: string
+    name: string
+    pkStatus: string
+    channels: number
+    contacts: number
+    warnings: string[]
+  } | null>(null)
+  const [restoreModal, setRestoreModal] = useState<{
+    open: boolean
+    filename: string
+    backup: RadioBackupPayload | null
+    restoring: boolean
+    result: RadioRestoreResult | null
+    opts: {
+      restore_private_key: boolean
+      restore_identity: boolean
+      restore_radio_params: boolean
+      restore_other_params: boolean
+      restore_pin: boolean
+      sync_gateway_pin: boolean
+      restore_channels: boolean
+      restore_contacts: boolean
+      reset_contact_paths: boolean
+      sync_clock: boolean
+    }
+  }>({
+    open: false,
+    filename: '',
+    backup: null,
+    restoring: false,
+    result: null,
+    opts: {
+      restore_private_key: true,
+      restore_identity: true,
+      restore_radio_params: true,
+      restore_other_params: true,
+      restore_pin: false,
+      sync_gateway_pin: true,
+      restore_channels: true,
+      restore_contacts: true,
+      reset_contact_paths: false,
+      sync_clock: true,
+    },
+  })
 
   useEffect(() => {
     if (!settings) return
@@ -1434,7 +1522,152 @@ curl -X POST ${window.location.origin}/api/alerts/send \\
           {/* BACKUP & PRUNE */}
           {section === 'backup' && (
             <div className="space-y-4">
-              <SettingGroup title="Configuration">
+              <SettingGroup
+                title="Companion Radio Backup"
+                action={
+                  radio?.connected ? (
+                    <Badge tone="ok">{radio.self_info?.name || 'Connected'}</Badge>
+                  ) : (
+                    <Badge tone="err">Radio Offline</Badge>
+                  )
+                }
+              >
+                <div className="space-y-2.5 px-3.5 py-3">
+                  <p className="text-xs leading-relaxed text-slate-400">
+                    Exports the companion radio&apos;s flash state: Ed25519 private key (when enabled by firmware),
+                    identity, LoRa RF params, channel secrets, contacts, and synced BLE PIN. Keep this file private.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={!radio?.connected || radioBackupBusy}
+                      onClick={async () => {
+                        setRadioBackupBusy(true)
+                        try {
+                          const data = await api<RadioBackupPayload>('/api/radio/backup?include_private_key=true')
+                          const safeName = (data.identity?.name || 'radio')
+                            .toLowerCase()
+                            .replace(/[^a-z0-9_-]+/g, '-')
+                            .replace(/^-+|-+$/g, '') || 'radio'
+                          const filename = `meshcore-radio-${safeName}-${new Date().toISOString().slice(0, 10)}.json`
+                          const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+                          const url = URL.createObjectURL(blob)
+                          const a = document.createElement('a')
+                          a.href = url
+                          a.download = filename
+                          a.click()
+                          URL.revokeObjectURL(url)
+                          const pkStatus = data.identity?.private_key_status || 'unknown'
+                          setLastRadioBackup({
+                            filename,
+                            name: data.identity?.name || 'Companion',
+                            pkStatus,
+                            channels: data.channels?.length ?? 0,
+                            contacts: data.contacts?.length ?? 0,
+                            warnings: data.warnings || [],
+                          })
+                          toast(
+                            pkStatus === 'ok'
+                              ? `Exported full radio backup (${data.channels?.length ?? 0} ch, ${data.contacts?.length ?? 0} contacts)`
+                              : `Exported radio backup (private key: ${pkStatus})`,
+                            pkStatus === 'ok' ? 'ok' : 'info'
+                          )
+                        } catch (err) {
+                          toast(err instanceof Error ? err.message : 'Radio backup failed', 'err')
+                        } finally {
+                          setRadioBackupBusy(false)
+                        }
+                      }}
+                    >
+                      {radioBackupBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}{' '}
+                      Backup Radio
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={!radio?.connected || radioBackupBusy}
+                      onClick={() => radioBackupRef.current?.click()}
+                    >
+                      <Upload className="h-3.5 w-3.5" /> Restore Radio
+                    </Button>
+                    <input
+                      ref={radioBackupRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0]
+                        if (!f) return
+                        try {
+                          const parsed = JSON.parse(await f.text()) as RadioBackupPayload
+                          if (parsed.format && parsed.format !== 'meshcore_radio_backup') {
+                            throw new Error('Selected JSON is not a MeshCore radio backup file')
+                          }
+                          if (!parsed.identity && !parsed.radio_params && !parsed.channels && !parsed.contacts) {
+                            throw new Error('Backup file contains no recognizable radio sections')
+                          }
+                          const hasPk = Boolean(parsed.identity?.private_key_hex)
+                          setRestoreModal({
+                            open: true,
+                            filename: f.name,
+                            backup: parsed,
+                            restoring: false,
+                            result: null,
+                            opts: {
+                              restore_private_key: hasPk,
+                              restore_identity: Boolean(parsed.identity?.name || parsed.identity?.adv_lat != null),
+                              restore_radio_params: Boolean(parsed.radio_params?.freq != null),
+                              restore_other_params: Boolean(
+                                parsed.other_params && Object.keys(parsed.other_params).length > 0
+                              ),
+                              restore_pin: false,
+                              sync_gateway_pin: true,
+                              restore_channels: (parsed.channels?.length ?? 0) > 0,
+                              restore_contacts: (parsed.contacts?.length ?? 0) > 0,
+                              reset_contact_paths: false,
+                              sync_clock: true,
+                            },
+                          })
+                        } catch (err) {
+                          toast(err instanceof Error ? err.message : 'Invalid radio backup JSON', 'err')
+                        } finally {
+                          e.target.value = ''
+                        }
+                      }}
+                    />
+                  </div>
+                  {lastRadioBackup && (
+                    <div
+                      className={`rounded-xl border px-3 py-2 text-xs ${
+                        lastRadioBackup.pkStatus === 'ok'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                          : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-2 font-medium">
+                        <span>{lastRadioBackup.filename}</span>
+                        <span className="font-mono text-[11px] opacity-80">
+                          key: {lastRadioBackup.pkStatus} · {lastRadioBackup.channels} ch · {lastRadioBackup.contacts}{' '}
+                          contacts
+                        </span>
+                      </div>
+                      {lastRadioBackup.warnings.length > 0 && (
+                        <ul className="mt-1 list-disc pl-4 text-[11px] text-amber-200/90">
+                          {lastRadioBackup.warnings.map((w, i) => (
+                            <li key={i}>{w}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </SettingGroup>
+
+              <SettingGroup title="Gateway Configuration">
                 <div className="flex flex-wrap items-center gap-2 px-3.5 py-3">
                   <Button
                     size="sm"
@@ -1516,6 +1749,225 @@ curl -X POST ${window.location.origin}/api/alerts/send \\
           )}
         </div>
       </div>
+
+      {/* Radio Restore Preview & Options Modal */}
+      <Modal
+        open={restoreModal.open}
+        onClose={() => {
+          if (!restoreModal.restoring) setRestoreModal((prev) => ({ ...prev, open: false }))
+        }}
+        title="Restore Companion Radio"
+        subtitle={restoreModal.filename || 'Review backup contents before writing to radio flash'}
+      >
+        {restoreModal.backup && (
+          <div className="space-y-3.5">
+            <div className="rounded-xl border border-slate-800 bg-[#0b1018] p-3 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Node</span>
+                <span className="font-mono font-semibold text-white">
+                  {restoreModal.backup.identity?.name || 'Unnamed'}
+                </span>
+              </div>
+              {restoreModal.backup.device?.public_key && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Public Key</span>
+                  <span className="font-mono text-slate-300">
+                    {restoreModal.backup.device.public_key.slice(0, 12)}…
+                    {restoreModal.backup.device.public_key.slice(-6)}
+                  </span>
+                </div>
+              )}
+              {restoreModal.backup.radio_params?.freq != null && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">LoRa RF</span>
+                  <span className="font-mono text-slate-300">
+                    {restoreModal.backup.radio_params.freq} MHz · BW {restoreModal.backup.radio_params.bw} · SF
+                    {restoreModal.backup.radio_params.sf} · CR{restoreModal.backup.radio_params.cr}
+                    {restoreModal.backup.radio_params.tx_power != null
+                      ? ` · ${restoreModal.backup.radio_params.tx_power} dBm`
+                      : ''}
+                  </span>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Contents</span>
+                <span className="font-mono text-slate-300">
+                  {restoreModal.backup.identity?.private_key_hex ? 'Private Key ✓' : 'No Private Key'} ·{' '}
+                  {restoreModal.backup.channels?.length ?? 0} ch · {restoreModal.backup.contacts?.length ?? 0} contacts
+                </span>
+              </div>
+            </div>
+
+            {!restoreModal.result && (
+              <div className="divide-y divide-slate-800/70 overflow-hidden rounded-xl border border-slate-800 bg-[#0d131d]">
+                <SettingRow label="Private Key (Ed25519 identity)">
+                  <Switch
+                    checked={restoreModal.opts.restore_private_key}
+                    disabled={!restoreModal.backup.identity?.private_key_hex}
+                    onChange={(v) =>
+                      setRestoreModal((p) => ({
+                        ...p,
+                        opts: { ...p.opts, restore_private_key: Boolean(p.backup?.identity?.private_key_hex) && v },
+                      }))
+                    }
+                  />
+                </SettingRow>
+                <SettingRow label="Identity (Name & GPS)">
+                  <Switch
+                    checked={restoreModal.opts.restore_identity}
+                    onChange={(v) => setRestoreModal((p) => ({ ...p, opts: { ...p.opts, restore_identity: v } }))}
+                  />
+                </SettingRow>
+                <SettingRow label="LoRa RF Parameters & TX Power">
+                  <Switch
+                    checked={restoreModal.opts.restore_radio_params}
+                    onChange={(v) => setRestoreModal((p) => ({ ...p, opts: { ...p.opts, restore_radio_params: v } }))}
+                  />
+                </SettingRow>
+                <SettingRow label="Radio Options (Telemetry / Multi-ACK)">
+                  <Switch
+                    checked={restoreModal.opts.restore_other_params}
+                    onChange={(v) => setRestoreModal((p) => ({ ...p, opts: { ...p.opts, restore_other_params: v } }))}
+                  />
+                </SettingRow>
+                <SettingRow label={`Channels & Secrets (${restoreModal.backup.channels?.length ?? 0})`}>
+                  <Switch
+                    checked={restoreModal.opts.restore_channels}
+                    onChange={(v) => setRestoreModal((p) => ({ ...p, opts: { ...p.opts, restore_channels: v } }))}
+                  />
+                </SettingRow>
+                <SettingRow label={`Contacts (${restoreModal.backup.contacts?.length ?? 0})`}>
+                  <Switch
+                    checked={restoreModal.opts.restore_contacts}
+                    onChange={(v) => setRestoreModal((p) => ({ ...p, opts: { ...p.opts, restore_contacts: v } }))}
+                  />
+                </SettingRow>
+                {restoreModal.opts.restore_contacts && (
+                  <SettingRow label="Reset Contact Paths to Flood">
+                    <Switch
+                      checked={restoreModal.opts.reset_contact_paths}
+                      onChange={(v) =>
+                        setRestoreModal((p) => ({ ...p, opts: { ...p.opts, reset_contact_paths: v } }))
+                      }
+                    />
+                  </SettingRow>
+                )}
+                {restoreModal.backup.ble_pin != null && String(restoreModal.backup.ble_pin).trim() !== '' && (
+                  <SettingRow label={`Restore BLE PIN (${restoreModal.backup.ble_pin})`}>
+                    <Switch
+                      checked={restoreModal.opts.restore_pin}
+                      onChange={(v) => setRestoreModal((p) => ({ ...p, opts: { ...p.opts, restore_pin: v } }))}
+                    />
+                  </SettingRow>
+                )}
+              </div>
+            )}
+
+            {restoreModal.result && (
+              <div
+                className={`rounded-xl border p-3 text-xs space-y-1.5 ${
+                  restoreModal.result.ok
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                    : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-semibold">
+                  {restoreModal.result.ok ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                  ) : (
+                    <AlertTriangle className="h-4 w-4 text-amber-400" />
+                  )}
+                  <span>
+                    {restoreModal.result.ok ? 'Radio restore complete' : 'Restore finished with warnings'}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px]">
+                  Applied: {restoreModal.result.applied.join(', ') || 'none'} · {restoreModal.result.counts.channels}{' '}
+                  ch · {restoreModal.result.counts.contacts} contacts
+                </div>
+                {restoreModal.result.errors.length > 0 && (
+                  <ul className="list-disc pl-4 text-[11px] text-rose-200">
+                    {restoreModal.result.errors.map((e, i) => (
+                      <li key={i}>{e}</li>
+                    ))}
+                  </ul>
+                )}
+                {restoreModal.result.reboot_recommended && (
+                  <p className="pt-1 text-[11px] text-amber-200">
+                    Private key or BLE PIN was updated — reboot the radio so the changes take effect.
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <Button
+                size="sm"
+                disabled={restoreModal.restoring}
+                onClick={() => setRestoreModal((p) => ({ ...p, open: false }))}
+              >
+                {restoreModal.result ? 'Close' : 'Cancel'}
+              </Button>
+              {restoreModal.result?.reboot_recommended && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={async () => {
+                    try {
+                      await api('/api/radio/reboot', { method: 'POST' })
+                      toast('Reboot sent to companion radio')
+                      setRestoreModal((p) => ({ ...p, open: false }))
+                      await refreshAll()
+                    } catch (err) {
+                      toast(err instanceof Error ? err.message : 'Reboot failed', 'err')
+                    }
+                  }}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Reboot Radio Now
+                </Button>
+              )}
+              {!restoreModal.result && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={restoreModal.restoring}
+                  onClick={async () => {
+                    if (!restoreModal.backup) return
+                    setRestoreModal((p) => ({ ...p, restoring: true }))
+                    try {
+                      const res = await api<RadioRestoreResult>('/api/radio/restore', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          backup: restoreModal.backup,
+                          ...restoreModal.opts,
+                        }),
+                      })
+                      setRestoreModal((p) => ({ ...p, restoring: false, result: res }))
+                      toast(
+                        res.ok
+                          ? `Restored radio (${res.counts.channels} ch, ${res.counts.contacts} contacts)`
+                          : `Restored with ${res.errors.length} error(s)`,
+                        res.ok ? 'ok' : 'info'
+                      )
+                      await refreshAll()
+                    } catch (err) {
+                      setRestoreModal((p) => ({ ...p, restoring: false }))
+                      toast(err instanceof Error ? err.message : 'Restore failed', 'err')
+                    }
+                  }}
+                >
+                  {restoreModal.restoring ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}{' '}
+                  Write to Radio
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Contact QR Modal (triggered from Settings -> Radio -> Share Contact QR) */}
       <Modal

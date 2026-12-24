@@ -300,6 +300,25 @@ class BaseMeshTransport:
     async def trace_path(self, path_hex: str = "", timeout: float = 12.0) -> dict[str, Any]:
         raise NotImplementedError
 
+    async def export_radio_backup(self, include_private_key: bool = True) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def restore_radio_backup(
+        self,
+        backup: dict[str, Any],
+        *,
+        restore_private_key: bool = True,
+        restore_identity: bool = True,
+        restore_radio_params: bool = True,
+        restore_other_params: bool = True,
+        restore_pin: bool = False,
+        restore_channels: bool = True,
+        restore_contacts: bool = True,
+        reset_contact_paths: bool = False,
+        sync_clock: bool = True,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
     def get_status(self) -> dict[str, Any]:
         raise NotImplementedError
 
@@ -1390,6 +1409,459 @@ class MeshCoreTransport(BaseMeshTransport):
             if not waiter.done():
                 waiter.cancel()
                 await asyncio.gather(waiter, return_exceptions=True)
+
+    async def export_radio_backup(self, include_private_key: bool = True) -> dict[str, Any]:
+        from datetime import datetime, timezone
+        from meshcore import EventType
+
+        if not self._mc or not self._connected:
+            raise RuntimeError("MeshCore companion radio is not connected")
+
+        warnings: list[str] = []
+
+        # Refresh self_info and device_info before capturing state
+        try:
+            await self._mc.commands.send_appstart()
+        except Exception as exc:
+            warnings.append(f"Could not refresh self_info: {exc}")
+        try:
+            dev_res = await self._mc.commands.send_device_query()
+            if dev_res.type != EventType.ERROR and isinstance(dev_res.payload, dict):
+                self._device_info = dev_res.payload
+        except Exception as exc:
+            warnings.append(f"Could not refresh device_info: {exc}")
+
+        si = dict(self._mc.self_info or {})
+        public_key = str(si.get("public_key") or "").strip().lower()
+
+        # 1. Export Ed25519 private key (64 bytes -> 128 hex chars)
+        private_key_hex: str | None = None
+        private_key_status = "skipped"
+        if include_private_key:
+            try:
+                pk_res = await self._mc.commands.export_private_key()
+                disabled_type = getattr(EventType, "DISABLED", None)
+                pk_type = getattr(EventType, "PRIVATE_KEY", None)
+                if pk_res is None:
+                    private_key_status = "error"
+                    warnings.append("Radio did not respond to private key export.")
+                elif disabled_type is not None and pk_res.type == disabled_type:
+                    private_key_status = "disabled"
+                    warnings.append(
+                        "Private key export is disabled in this firmware build — restoring this backup will NOT preserve the node's public key."
+                    )
+                elif pk_res.type == EventType.ERROR:
+                    private_key_status = "error"
+                    warnings.append(f"Private key export returned error: {pk_res.payload}")
+                elif pk_type is None or pk_res.type == pk_type:
+                    payload = pk_res.payload
+                    raw_key = payload.get("private_key") if isinstance(payload, dict) else payload
+                    if isinstance(raw_key, (bytes, bytearray)):
+                        hex_val = bytes(raw_key).hex().lower()
+                    elif isinstance(raw_key, str):
+                        hex_val = raw_key.strip().lower()
+                    else:
+                        hex_val = ""
+                    if len(hex_val) == 128:
+                        private_key_hex = hex_val
+                        private_key_status = "ok"
+                    else:
+                        private_key_status = "error"
+                        warnings.append(f"Unexpected private key length ({len(hex_val)} hex chars; expected 128).")
+                else:
+                    private_key_status = "error"
+                    warnings.append(f"Unexpected private key response type: {pk_res.type}")
+            except Exception as exc:
+                private_key_status = "error"
+                warnings.append(f"Private key export failed: {exc}")
+
+        # 2. Export channels (including 16-byte secrets)
+        raw_max_ch = self._device_info.get("max_channels")
+        try:
+            max_channels = max(8, min(int(raw_max_ch), 40)) if raw_max_ch else 8
+        except (TypeError, ValueError):
+            max_channels = 8
+
+        channels: list[dict[str, Any]] = []
+        channel_names: dict[int, str] = {0: "Public"}
+        for idx in range(max_channels):
+            try:
+                res = await self._mc.commands.get_channel(idx)
+                if res.type == EventType.ERROR:
+                    if idx >= 8:
+                        break
+                    continue
+                if res.type == EventType.CHANNEL_INFO and isinstance(res.payload, dict):
+                    name = str(res.payload.get("channel_name") or "").strip()
+                    raw_secret = res.payload.get("channel_secret")
+                    if isinstance(raw_secret, (bytes, bytearray)):
+                        secret_hex = bytes(raw_secret).hex().lower()
+                    elif isinstance(raw_secret, str):
+                        secret_hex = raw_secret.strip().lower()
+                    else:
+                        secret_hex = ""
+                    all_zero = (not secret_hex) or set(secret_hex) == {"0"}
+                    if idx == 0:
+                        eff_name = name or "Public"
+                        channel_names[0] = eff_name
+                        channels.append(
+                            {
+                                "channel_idx": 0,
+                                "name": eff_name,
+                                "secret_hex": secret_hex,
+                            }
+                        )
+                    elif name or not all_zero:
+                        if name:
+                            channel_names[idx] = name
+                        channels.append(
+                            {
+                                "channel_idx": idx,
+                                "name": name,
+                                "secret_hex": secret_hex,
+                            }
+                        )
+            except Exception:
+                break
+        self._channels = channel_names
+
+        # 3. Export contacts directly from radio flash
+        contacts: list[dict[str, Any]] = []
+        try:
+            await self._mc.commands.get_contacts()
+            raw_contacts = self._mc.contacts or {}
+            items = raw_contacts.values() if isinstance(raw_contacts, dict) else raw_contacts
+            for c in items:
+                if not isinstance(c, dict):
+                    continue
+                pkey = str(c.get("public_key") or "").strip().lower()
+                if len(pkey) != 64:
+                    continue
+                contacts.append(
+                    {
+                        "public_key": pkey,
+                        "adv_name": str(c.get("adv_name") or "").strip(),
+                        "type": int(c.get("type") or 1),
+                        "flags": int(c.get("flags") or 0),
+                        "adv_lat": float(c.get("adv_lat") or 0.0),
+                        "adv_lon": float(c.get("adv_lon") or 0.0),
+                        "out_path": str(c.get("out_path") or ""),
+                        "out_path_len": int(c.get("out_path_len") if c.get("out_path_len") is not None else -1),
+                        "out_path_hash_mode": int(c.get("out_path_hash_mode") or 0),
+                        "last_advert": int(c.get("last_advert") or 0),
+                    }
+                )
+        except Exception as exc:
+            warnings.append(f"Contact export failed: {exc}")
+
+        radio_params: dict[str, Any] = {}
+        for dst_key, src_key in (
+            ("freq", "radio_freq"),
+            ("bw", "radio_bw"),
+            ("sf", "radio_sf"),
+            ("cr", "radio_cr"),
+            ("tx_power", "tx_power"),
+        ):
+            if si.get(src_key) is not None:
+                radio_params[dst_key] = si[src_key]
+
+        other_params: dict[str, Any] = {}
+        for k in (
+            "manual_add_contacts",
+            "telemetry_mode_base",
+            "telemetry_mode_loc",
+            "telemetry_mode_env",
+            "adv_loc_policy",
+            "multi_acks",
+        ):
+            if si.get(k) is not None:
+                other_params[k] = si[k]
+
+        return {
+            "format": "meshcore_radio_backup",
+            "version": 1,
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "device": {
+                "firmware": self._device_info.get("ver") or self._device_info.get("model") or "",
+                "model": self._device_info.get("model") or "",
+                "public_key": public_key,
+                "max_channels": max_channels,
+                "max_contacts": self._device_info.get("max_contacts"),
+                "transport_mode": self.mode,
+            },
+            "identity": {
+                "name": str(si.get("name") or ""),
+                "adv_type": int(si.get("adv_type") or 1),
+                "adv_lat": si.get("adv_lat"),
+                "adv_lon": si.get("adv_lon"),
+                "private_key_hex": private_key_hex,
+                "private_key_status": private_key_status,
+            },
+            "radio_params": radio_params,
+            "other_params": other_params,
+            "ble_pin": None,
+            "channels": channels,
+            "contacts": contacts,
+            "warnings": warnings,
+        }
+
+    async def restore_radio_backup(
+        self,
+        backup: dict[str, Any],
+        *,
+        restore_private_key: bool = True,
+        restore_identity: bool = True,
+        restore_radio_params: bool = True,
+        restore_other_params: bool = True,
+        restore_pin: bool = False,
+        restore_channels: bool = True,
+        restore_contacts: bool = True,
+        reset_contact_paths: bool = False,
+        sync_clock: bool = True,
+    ) -> dict[str, Any]:
+        from meshcore import EventType
+
+        if not self._mc or not self._connected:
+            raise RuntimeError("MeshCore companion radio is not connected")
+        if not isinstance(backup, dict):
+            raise ValueError("Backup payload must be a JSON object")
+
+        applied: list[str] = []
+        skipped: list[str] = []
+        errors: list[str] = []
+        counts = {"channels": 0, "contacts": 0}
+        reboot_recommended = False
+        restored_pin: int | None = None
+
+        identity = backup.get("identity") if isinstance(backup.get("identity"), dict) else {}
+
+        # 1. Private key
+        if restore_private_key:
+            pk_hex = str(identity.get("private_key_hex") or "").strip().lower()
+            if pk_hex:
+                try:
+                    pk_bytes = bytes.fromhex(pk_hex)
+                    if len(pk_bytes) != 64:
+                        raise ValueError(f"Expected 64-byte (128-hex) private key, got {len(pk_bytes)} bytes")
+                    res = await self._mc.commands.import_private_key(pk_bytes)
+                    if res.type == EventType.ERROR:
+                        errors.append(f"Private key import failed: {res.payload}")
+                    else:
+                        applied.append("private_key")
+                        reboot_recommended = True
+                except Exception as exc:
+                    errors.append(f"Private key import failed: {exc}")
+            else:
+                skipped.append("private_key")
+
+        # 2. Identity (name + GPS coords)
+        if restore_identity:
+            name = str(identity.get("name") or "").strip()
+            lat = identity.get("adv_lat")
+            lon = identity.get("adv_lon")
+            id_done = False
+            if name:
+                try:
+                    res = await self._mc.commands.set_name(name[:32])
+                    if res.type == EventType.ERROR:
+                        errors.append(f"Set name failed: {res.payload}")
+                    else:
+                        id_done = True
+                except Exception as exc:
+                    errors.append(f"Set name failed: {exc}")
+            if lat is not None and lon is not None:
+                try:
+                    res = await self._mc.commands.set_coords(float(lat), float(lon))
+                    if res.type == EventType.ERROR:
+                        errors.append(f"Set coordinates failed: {res.payload}")
+                    else:
+                        id_done = True
+                except Exception as exc:
+                    errors.append(f"Set coordinates failed: {exc}")
+            if id_done:
+                applied.append("identity")
+            elif not name and (lat is None or lon is None):
+                skipped.append("identity")
+
+        # 3. Radio RF parameters
+        if restore_radio_params:
+            rp = backup.get("radio_params") if isinstance(backup.get("radio_params"), dict) else {}
+            if all(rp.get(k) is not None for k in ("freq", "bw", "sf", "cr")):
+                try:
+                    res = await self._mc.commands.set_radio(
+                        float(rp["freq"]), float(rp["bw"]), int(rp["sf"]), int(rp["cr"])
+                    )
+                    if res.type == EventType.ERROR:
+                        errors.append(f"Set LoRa RF params failed: {res.payload}")
+                    else:
+                        applied.append("radio_params")
+                except Exception as exc:
+                    errors.append(f"Set LoRa RF params failed: {exc}")
+            else:
+                skipped.append("radio_params")
+            if rp.get("tx_power") is not None:
+                try:
+                    res_tx = await self._mc.commands.set_tx_power(int(rp["tx_power"]))
+                    if res_tx.type == EventType.ERROR:
+                        errors.append(f"Set TX power failed: {res_tx.payload}")
+                    else:
+                        applied.append("tx_power")
+                except Exception as exc:
+                    errors.append(f"Set TX power failed: {exc}")
+
+        # 4. Other radio parameters (manual_add_contacts, telemetry modes, adv_loc_policy, multi_acks)
+        if restore_other_params:
+            op = backup.get("other_params") if isinstance(backup.get("other_params"), dict) else {}
+            req_base = (
+                "manual_add_contacts",
+                "telemetry_mode_base",
+                "telemetry_mode_loc",
+                "telemetry_mode_env",
+                "adv_loc_policy",
+            )
+            if all(op.get(k) is not None for k in req_base):
+                try:
+                    if op.get("multi_acks") is not None and hasattr(self._mc.commands, "set_other_params_from_infos"):
+                        infos = {
+                            "manual_add_contacts": int(bool(op["manual_add_contacts"])),
+                            "telemetry_mode_base": int(op["telemetry_mode_base"]),
+                            "telemetry_mode_loc": int(op["telemetry_mode_loc"]),
+                            "telemetry_mode_env": int(op["telemetry_mode_env"]),
+                            "adv_loc_policy": int(op["adv_loc_policy"]),
+                            "multi_acks": int(op["multi_acks"]),
+                        }
+                        res = await self._mc.commands.set_other_params_from_infos(infos)
+                    else:
+                        res = await self._mc.commands.set_other_params(
+                            bool(op["manual_add_contacts"]),
+                            int(op["telemetry_mode_base"]),
+                            int(op["telemetry_mode_loc"]),
+                            int(op["telemetry_mode_env"]),
+                            int(op["adv_loc_policy"]),
+                        )
+                    if res.type == EventType.ERROR:
+                        errors.append(f"Set other params failed: {res.payload}")
+                    else:
+                        applied.append("other_params")
+                except Exception as exc:
+                    errors.append(f"Set other params failed: {exc}")
+            else:
+                skipped.append("other_params")
+
+        # 5. BLE PIN (optional — off by default so USB/new-PIN users aren't locked out unexpectedly)
+        if restore_pin:
+            raw_pin = backup.get("ble_pin")
+            if raw_pin is not None and str(raw_pin).strip() != "":
+                try:
+                    pin_val = int(str(raw_pin).strip())
+                    if pin_val != 0 and not (100000 <= pin_val <= 999999):
+                        raise ValueError("PIN must be 100000–999999 or 0")
+                    res = await self._mc.commands.set_devicepin(pin_val)
+                    if res.type == EventType.ERROR:
+                        errors.append(f"Set BLE PIN failed: {res.payload}")
+                    else:
+                        restored_pin = pin_val
+                        applied.append("ble_pin")
+                        reboot_recommended = True
+                except Exception as exc:
+                    errors.append(f"Set BLE PIN failed: {exc}")
+            else:
+                skipped.append("ble_pin")
+
+        # 6. Channels
+        if restore_channels:
+            ch_list = backup.get("channels") if isinstance(backup.get("channels"), list) else []
+            for ch in ch_list:
+                if not isinstance(ch, dict) or ch.get("channel_idx") is None:
+                    continue
+                try:
+                    idx = int(ch["channel_idx"])
+                    ch_name = str(ch.get("name") or "").strip()
+                    if idx == 0 and not ch_name:
+                        ch_name = "Public"
+                    sec_hex = str(ch.get("secret_hex") or "").strip().lower()
+                    sec_bytes = bytes.fromhex(sec_hex) if len(sec_hex) == 32 else None
+                    if not ch_name and sec_bytes is None:
+                        continue
+                    res = await self._mc.commands.set_channel(idx, ch_name[:32], sec_bytes)
+                    if res.type == EventType.ERROR:
+                        errors.append(f"Channel {idx} ({ch_name}) failed: {res.payload}")
+                    else:
+                        counts["channels"] += 1
+                except Exception as exc:
+                    errors.append(f"Channel {ch.get('channel_idx')} failed: {exc}")
+            if counts["channels"] > 0:
+                applied.append("channels")
+            await self._sync_channels_unlocked()
+
+        # 7. Contacts
+        if restore_contacts:
+            c_list = backup.get("contacts") if isinstance(backup.get("contacts"), list) else []
+            for c in c_list:
+                if not isinstance(c, dict):
+                    continue
+                pub = str(c.get("public_key") or "").strip().lower()
+                if len(pub) != 64:
+                    continue
+                try:
+                    bytes.fromhex(pub)
+                    out_path_len = -1 if reset_contact_paths else int(
+                        c.get("out_path_len") if c.get("out_path_len") is not None else -1
+                    )
+                    out_path = "" if reset_contact_paths else str(c.get("out_path") or "")
+                    payload = {
+                        "public_key": pub,
+                        "type": max(1, min(4, int(c.get("type") or 1))),
+                        "flags": int(c.get("flags") or 0),
+                        "out_path_len": out_path_len,
+                        "out_path": out_path,
+                        "out_path_hash_mode": int(c.get("out_path_hash_mode") or 0),
+                        "adv_name": (str(c.get("adv_name") or "").strip() or pub[:12])[:32],
+                        "last_advert": int(c.get("last_advert") or int(time.time())),
+                        "adv_lat": float(c.get("adv_lat") or 0.0),
+                        "adv_lon": float(c.get("adv_lon") or 0.0),
+                    }
+                    res = await self._mc.commands.add_contact(payload)
+                    if res.type == EventType.ERROR:
+                        errors.append(f"Contact {payload['adv_name']} ({pub[:12]}) failed: {res.payload}")
+                    else:
+                        counts["contacts"] += 1
+                except Exception as exc:
+                    errors.append(f"Contact {pub[:12]} failed: {exc}")
+            if counts["contacts"] > 0:
+                applied.append("contacts")
+            try:
+                await self._mc.commands.get_contacts()
+                await self._push_existing_contacts()
+            except Exception:
+                pass
+
+        # 8. Sync UTC clock
+        if sync_clock:
+            try:
+                res = await self._mc.commands.set_time(int(time.time()))
+                if res.type != EventType.ERROR:
+                    applied.append("clock")
+            except Exception:
+                pass
+
+        # Refresh self_info & notify UI
+        try:
+            await self._mc.commands.send_appstart()
+        except Exception:
+            pass
+        await self._emit_status()
+
+        return {
+            "ok": len(errors) == 0,
+            "applied": applied,
+            "skipped": skipped,
+            "counts": counts,
+            "errors": errors,
+            "reboot_recommended": reboot_recommended,
+            "restored_pin": restored_pin,
+            "radio": self.get_status(),
+        }
 
     def get_status(self) -> dict[str, Any]:
         alive = self.is_connected

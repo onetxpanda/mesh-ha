@@ -45,6 +45,7 @@ from mesh_gateway.models import (
     RadioIdentityUpdate,
     RadioParamsUpdate,
     RadioPinUpdate,
+    RadioRestoreRequest,
     RoleCreate,
     RoleUpdate,
     SendMessageRequest,
@@ -422,6 +423,86 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 sender_name=str(self_name),
                 raw_text="Reboot companion radio",
                 status="ok",
+            )
+            await dispatcher.events.publish("log", log_entry)
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/radio/backup")
+    async def radio_backup(include_private_key: bool = True) -> dict[str, Any]:
+        try:
+            backup = await dispatcher.transport_manager.transport.export_radio_backup(
+                include_private_key=include_private_key
+            )
+            gw_settings = db.get_settings()
+            stored_pin = str(gw_settings.get("ble_pin") or "").strip()
+            if stored_pin:
+                backup["ble_pin"] = stored_pin
+            id_info = backup.get("identity") or {}
+            pk_status = id_info.get("private_key_status") or "unknown"
+            self_name = id_info.get("name") or "Companion"
+            log_entry = db.add_audit_log(
+                direction="outbound",
+                sender_key="radio_backup",
+                sender_name=str(self_name),
+                raw_text=(
+                    f"Exported radio backup (key={pk_status}, "
+                    f"{len(backup.get('channels') or [])} ch, {len(backup.get('contacts') or [])} contacts)"
+                ),
+                status="ok",
+                meta={
+                    "private_key_status": pk_status,
+                    "channels": len(backup.get("channels") or []),
+                    "contacts": len(backup.get("contacts") or []),
+                },
+            )
+            await dispatcher.events.publish("log", log_entry)
+            return backup
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/radio/restore")
+    async def radio_restore(body: RadioRestoreRequest) -> dict[str, Any]:
+        try:
+            res = await dispatcher.transport_manager.transport.restore_radio_backup(
+                body.backup,
+                restore_private_key=body.restore_private_key,
+                restore_identity=body.restore_identity,
+                restore_radio_params=body.restore_radio_params,
+                restore_other_params=body.restore_other_params,
+                restore_pin=body.restore_pin,
+                restore_channels=body.restore_channels,
+                restore_contacts=body.restore_contacts,
+                reset_contact_paths=body.reset_contact_paths,
+                sync_clock=body.sync_clock,
+            )
+            restored_pin = res.get("restored_pin")
+            if body.restore_pin and body.sync_gateway_pin and restored_pin is not None:
+                new_ble_pin = "" if int(restored_pin) == 0 else str(int(restored_pin))
+                db.update_settings({"ble_pin": new_ble_pin})
+                transport = dispatcher.transport_manager.transport
+                if hasattr(transport, "ble_pin"):
+                    transport.ble_pin = new_ble_pin
+            self_name = (
+                (res.get("radio") or {}).get("self_info") or {}
+            ).get("name") or "Companion"
+            counts = res.get("counts") or {}
+            log_entry = db.add_audit_log(
+                direction="outbound",
+                sender_key="radio_restore",
+                sender_name=str(self_name),
+                raw_text=(
+                    f"Restored radio backup ({', '.join(res.get('applied') or []) or 'none'}; "
+                    f"{counts.get('channels', 0)} ch, {counts.get('contacts', 0)} contacts)"
+                ),
+                status="ok" if res.get("ok") else "error",
+                meta={
+                    "applied": res.get("applied"),
+                    "counts": counts,
+                    "error_count": len(res.get("errors") or []),
+                    "reboot_recommended": res.get("reboot_recommended"),
+                },
             )
             await dispatcher.events.publish("log", log_entry)
             return res
