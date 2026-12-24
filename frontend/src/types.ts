@@ -251,6 +251,17 @@ export interface AuditLog {
   meta: Record<string, unknown> | null
 }
 
+export interface MessageRepeat {
+  timestamp: string
+  hops: string[]
+  hop_names?: string[]
+  path_len: number
+  snr: number | null
+  rssi: number | null
+  route_type: string
+  pkt_hash?: number | null
+}
+
 export interface ChatMessage {
   id: number
   timestamp: string
@@ -267,6 +278,9 @@ export interface ChatMessage {
   is_command: boolean
   command_status: string | null
   reply_to_msg_id?: number | null
+  repeat_count?: number
+  repeats?: MessageRepeat[]
+  acked?: boolean | null
 }
 
 export interface ChannelSummary {

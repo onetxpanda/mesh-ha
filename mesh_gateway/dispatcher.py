@@ -89,6 +89,8 @@ class CommandDispatcher:
         self._rf_last_snr: float | None = None
         self._rf_last_rssi: int | None = None
         self._rf_seq: int = 0
+        # Recent outbound messages awaiting flood-routed repeater echoes from RX_LOG_DATA
+        self._outbound_echo_trackers: deque[dict[str, Any]] = deque(maxlen=60)
 
     async def startup(self) -> None:
         settings = self.db.get_settings()
@@ -222,7 +224,100 @@ class CommandDispatcher:
             "rf_packet",
             {"packet": entry, "stats": self.get_rf_traffic_stats()},
         )
+        await self._match_outbound_echoes(pkt, entry)
         return entry
+
+    def _resolve_hop_names(self, hops: list[str]) -> list[str]:
+        if not hops:
+            return []
+        nodes = self.db.list_nodes()
+        resolved: list[str] = []
+        for h in hops:
+            hl = h.lower()
+            matches = [n for n in nodes if n["public_key"].startswith(hl)]
+            best = next((m for m in matches if m["node_type"] in (2, 3)), matches[0] if matches else None)
+            if best and best.get("name"):
+                resolved.append(str(best["name"]))
+            else:
+                resolved.append(hl.upper())
+        return resolved
+
+    async def _match_outbound_echoes(self, pkt: IncomingRfPacket, entry: dict[str, Any]) -> None:
+        route_upper = entry["route_type"]
+        if "FLOOD" not in route_upper:
+            return
+        ptype = entry["payload_type"]
+        if ptype not in ("GRP_TXT", "TEXT_MSG"):
+            return
+
+        now_mono = time.monotonic()
+        # Prune expired trackers
+        while self._outbound_echo_trackers and self._outbound_echo_trackers[0]["expires_mono"] < now_mono:
+            self._outbound_echo_trackers.popleft()
+        if not self._outbound_echo_trackers:
+            return
+
+        pkt_hash = pkt.pkt_hash
+        msg_text = (pkt.message_text or "").strip()
+        chan_lower = (pkt.channel_name or "").strip().lower()
+
+        matched: dict[str, Any] | None = None
+        for tr in reversed(self._outbound_echo_trackers):
+            if now_mono > tr["expires_mono"]:
+                continue
+            if ptype == "GRP_TXT" and tr["kind"] == "channel":
+                if pkt_hash is not None and pkt_hash in tr["pkt_hashes"]:
+                    matched = tr
+                    break
+                if msg_text and msg_text in tr["expected_texts"]:
+                    if not tr["channel_name"] or not chan_lower or chan_lower == tr["channel_name"]:
+                        matched = tr
+                        break
+            elif ptype == "TEXT_MSG" and tr["kind"] == "dm":
+                if pkt_hash is not None and pkt_hash in tr["pkt_hashes"]:
+                    matched = tr
+                    break
+                if (
+                    tr.get("dst_hash")
+                    and tr.get("src_hash")
+                    and pkt.dst_hash == tr["dst_hash"]
+                    and pkt.src_hash == tr["src_hash"]
+                    and (now_mono - tr["created_mono"]) <= 30.0
+                ):
+                    matched = tr
+                    break
+
+        if matched is None:
+            return
+
+        if pkt_hash is not None:
+            matched["pkt_hashes"].add(pkt_hash)
+
+        dedupe_key = (pkt_hash, entry["path"], pkt.recv_time)
+        if dedupe_key in matched["seen_keys"]:
+            return
+        matched["seen_keys"].add(dedupe_key)
+
+        hops = list(entry.get("hops") or [])
+        repeat_entry = {
+            "timestamp": entry["timestamp"],
+            "hops": hops,
+            "hop_names": self._resolve_hop_names(hops),
+            "path_len": int(entry.get("path_len") or len(hops)),
+            "snr": pkt.snr,
+            "rssi": pkt.rssi,
+            "route_type": route_upper,
+            "pkt_hash": pkt_hash,
+        }
+
+        msg_id = matched.get("msg_id")
+        if msg_id is None:
+            matched["pending_repeats"].append(repeat_entry)
+            return
+
+        updated = self.db.record_message_repeat(int(msg_id), repeat_entry)
+        if updated is not None:
+            await self.events.publish("chat_message_update", updated)
 
     def get_rf_traffic_stats(self) -> dict[str, Any]:
         now_mono = time.monotonic()
@@ -726,25 +821,51 @@ class CommandDispatcher:
         finally:
             await self._publish_traffic_status()
 
-        delay_ms = int(settings.get("chunk_delay_ms", 1500))
-        for idx, chunk in enumerate(chunks):
-            await self.traffic.pace_tx()
-            await self.transport_manager.transport.send_channel_message(channel_idx, chunk)
-            if idx < len(chunks) - 1 and delay_ms > 0:
-                await asyncio.sleep(delay_ms / 1000.0)
-
         channels = await self.transport_manager.transport.get_channels()
         ch_name = next((c["name"] for c in channels if c["channel_idx"] == channel_idx), "Public" if channel_idx == 0 else f"Channel {channel_idx}")
+        self_name = self._gateway_display_name()
+
+        now_mono = time.monotonic()
+        expected_texts = {f"{self_name}: {c}".strip() for c in chunks} | {c.strip() for c in chunks}
+        tracker: dict[str, Any] = {
+            "kind": "channel",
+            "msg_id": None,
+            "created_mono": now_mono,
+            "expires_mono": now_mono + 180.0,
+            "channel_name": ch_name.strip().lower(),
+            "expected_texts": expected_texts,
+            "pkt_hashes": set(),
+            "seen_keys": set(),
+            "pending_repeats": [],
+        }
+        self._outbound_echo_trackers.append(tracker)
+
+        delay_ms = int(settings.get("chunk_delay_ms", 1500))
+        try:
+            for idx, chunk in enumerate(chunks):
+                await self.traffic.pace_tx()
+                await self.transport_manager.transport.send_channel_message(channel_idx, chunk)
+                if idx < len(chunks) - 1 and delay_ms > 0:
+                    await asyncio.sleep(delay_ms / 1000.0)
+        except Exception:
+            try:
+                self._outbound_echo_trackers.remove(tracker)
+            except ValueError:
+                pass
+            raise
 
         chat_msg = self.db.add_message(
             kind="channel",
             direction="outbound",
             channel_idx=channel_idx,
             channel_name=ch_name,
-            sender_name=self._gateway_display_name(),
+            sender_name=self_name,
             text="\n".join(chunks),
             reply_to_msg_id=reply_to_msg_id,
+            repeats=tracker["pending_repeats"],
         )
+        tracker["msg_id"] = chat_msg["id"]
+        tracker["pending_repeats"] = []
         await self.events.publish("chat_message", chat_msg)
 
         log = self.db.add_audit_log(
@@ -791,10 +912,36 @@ class CommandDispatcher:
         settings = self.db.get_settings()
         client = self.db.find_client_by_key(destination)
         dest_name = client["name"] if client else f"Node-{destination[:6]}"
+        self_info = (self.transport_manager.get_status().get("self_info") or {})
+        self_pub = str(self_info.get("public_key") or "").strip().lower()
+        dest_key = (client["public_key"] if client else destination).strip().lower()
+        now_mono = time.monotonic()
+        tracker: dict[str, Any] = {
+            "kind": "dm",
+            "msg_id": None,
+            "created_mono": now_mono,
+            "expires_mono": now_mono + 90.0,
+            "dst_hash": dest_key[:2] if len(dest_key) >= 2 else "",
+            "src_hash": self_pub[:2] if len(self_pub) >= 2 else "",
+            "pkt_hashes": set(),
+            "seen_keys": set(),
+            "pending_repeats": [],
+        }
+        self._outbound_echo_trackers.append(tracker)
         try:
-            chunks = await self._send_reply(destination, text, settings)
+            chunks, acked = await self._send_reply_detailed(destination, text, settings)
         except TrafficPolicyError as exc:
+            try:
+                self._outbound_echo_trackers.remove(tracker)
+            except ValueError:
+                pass
             await self._log_traffic_rejection("direct", destination, dest_name, text, exc)
+            raise
+        except Exception:
+            try:
+                self._outbound_echo_trackers.remove(tracker)
+            except ValueError:
+                pass
             raise
 
         chat_msg = self.db.add_message(
@@ -804,7 +951,11 @@ class CommandDispatcher:
             sender_name=self._gateway_display_name(),
             text="\n".join(chunks),
             reply_to_msg_id=reply_to_msg_id,
+            repeats=tracker["pending_repeats"],
+            acked=acked,
         )
+        tracker["msg_id"] = chat_msg["id"]
+        tracker["pending_repeats"] = []
         await self.events.publish("chat_message", chat_msg)
 
         log = self.db.add_audit_log(
@@ -1068,19 +1219,19 @@ class CommandDispatcher:
         )
         await self.events.publish("audit_log", log)
 
-    async def _send_reply(
+    async def _send_reply_detailed(
         self,
         destination_key: str,
         text: str,
         settings: dict[str, Any],
-    ) -> list[str]:
+    ) -> tuple[list[str], bool | None]:
         chunks = chunk_message(
             text,
             max_bytes=int(settings.get("max_reply_bytes", 140)),
             max_chunks=int(settings.get("max_reply_chunks", 3)),
         )
         if not chunks:
-            return []
+            return [], None
 
         # Governed direct lane: fail fast without queuing if budget is insufficient
         self.traffic.consume("direct", cost=len(chunks))
@@ -1091,17 +1242,32 @@ class CommandDispatcher:
         max_flood_attempts = int(settings.get("traffic_max_flood_retries", 1))
         delay_ms = int(settings.get("chunk_delay_ms", 1500))
 
+        all_acked: bool | None = True
         for idx, chunk in enumerate(chunks):
             await self.traffic.pace_tx()
-            await self.transport_manager.transport.send_message(
+            res = await self.transport_manager.transport.send_message(
                 destination_key,
                 chunk,
                 use_retry=use_retry,
                 max_attempts=max_attempts,
                 max_flood_attempts=max_flood_attempts,
             )
+            if isinstance(res, dict) and "acked" in res:
+                if not res["acked"]:
+                    all_acked = False
+            else:
+                all_acked = None
             if idx < len(chunks) - 1 and delay_ms > 0:
                 await asyncio.sleep(delay_ms / 1000.0)
+        return chunks, all_acked
+
+    async def _send_reply(
+        self,
+        destination_key: str,
+        text: str,
+        settings: dict[str, Any],
+    ) -> list[str]:
+        chunks, _ = await self._send_reply_detailed(destination_key, text, settings)
         return chunks
 
     async def _record_and_return(

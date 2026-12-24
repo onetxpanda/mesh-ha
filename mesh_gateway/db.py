@@ -168,7 +168,10 @@ class Database:
                 is_command INTEGER NOT NULL DEFAULT 0,
                 command_status TEXT,
                 simulated INTEGER NOT NULL DEFAULT 0,
-                reply_to_msg_id INTEGER
+                reply_to_msg_id INTEGER,
+                repeat_count INTEGER NOT NULL DEFAULT 0,
+                repeats_json TEXT NOT NULL DEFAULT '[]',
+                acked INTEGER
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_chan ON messages(kind, channel_idx, id DESC);
@@ -219,6 +222,18 @@ class Database:
         if "reply_to_msg_id" not in existing_msg_cols:
             self._conn.execute(
                 "ALTER TABLE messages ADD COLUMN reply_to_msg_id INTEGER"
+            )
+        if "repeat_count" not in existing_msg_cols:
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN repeat_count INTEGER NOT NULL DEFAULT 0"
+            )
+        if "repeats_json" not in existing_msg_cols:
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN repeats_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "acked" not in existing_msg_cols:
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN acked INTEGER"
             )
         self._conn.commit()
 
@@ -1391,17 +1406,22 @@ class Database:
         command_status: str | None = None,
         simulated: bool = False,
         reply_to_msg_id: int | None = None,
+        repeats: list[dict[str, Any]] | None = None,
+        acked: bool | None = None,
     ) -> dict[str, Any]:
         ts = utc_now_iso()
         norm_key = peer_key.strip().lower() if peer_key else None
         norm_prefix = norm_key[:12] if norm_key else None
+        rep_list = list(repeats or [])[:50]
+        acked_val = None if acked is None else (1 if acked else 0)
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT INTO messages
                     (timestamp, kind, direction, channel_idx, channel_name, peer_key, peer_prefix,
-                     sender_name, text, snr, path_len, is_command, command_status, simulated, reply_to_msg_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     sender_name, text, snr, path_len, is_command, command_status, simulated,
+                     reply_to_msg_id, repeat_count, repeats_json, acked)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -1419,12 +1439,38 @@ class Database:
                     command_status,
                     1 if simulated else 0,
                     reply_to_msg_id,
+                    len(rep_list),
+                    json.dumps(rep_list),
+                    acked_val,
                 ),
             )
             mid = int(cur.lastrowid)
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone()
             return self._row_to_message(row)
+
+    def record_message_repeat(self, msg_id: int, repeat: dict[str, Any]) -> dict[str, Any] | None:
+        """Append a heard flood-repeat echo to an outbound message and increment repeat_count."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            if row is None:
+                return None
+            try:
+                reps = json.loads(row["repeats_json"]) if row["repeats_json"] else []
+                if not isinstance(reps, list):
+                    reps = []
+            except json.JSONDecodeError:
+                reps = []
+            if len(reps) < 50:
+                reps.append(repeat)
+            new_count = int(row["repeat_count"] or 0) + 1
+            self._conn.execute(
+                "UPDATE messages SET repeat_count = ?, repeats_json = ? WHERE id = ?",
+                (new_count, json.dumps(reps), msg_id),
+            )
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            return self._row_to_message(updated) if updated is not None else None
 
     def list_messages(
         self,
@@ -1603,6 +1649,16 @@ class Database:
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
+        repeats: list[dict[str, Any]] = []
+        raw_reps = row["repeats_json"] if "repeats_json" in row.keys() else None
+        if raw_reps:
+            try:
+                parsed = json.loads(raw_reps)
+                if isinstance(parsed, list):
+                    repeats = parsed
+            except json.JSONDecodeError:
+                repeats = []
+        raw_acked = row["acked"] if "acked" in row.keys() else None
         return {
             "id": row["id"],
             "timestamp": row["timestamp"],
@@ -1620,6 +1676,9 @@ class Database:
             "command_status": row["command_status"],
             "simulated": bool(row["simulated"]),
             "reply_to_msg_id": row["reply_to_msg_id"],
+            "repeat_count": int(row["repeat_count"] or 0) if "repeat_count" in row.keys() else 0,
+            "repeats": repeats,
+            "acked": None if raw_acked is None else bool(raw_acked),
         }
 
     @staticmethod

@@ -1,10 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronUp,
   CornerDownRight,
   Hash,
   MessageSquarePlus,
   MoreHorizontal,
   Plus,
+  Radio,
   Reply,
   Search,
   Send,
@@ -105,6 +110,7 @@ export function MessagesView() {
   const [highlightedId, setHighlightedId] = useState<number | null>(null)
   const [threadMenuOpen, setThreadMenuOpen] = useState(false)
   const [confirmClearArmed, setConfirmClearArmed] = useState(false)
+  const [expandedRepeats, setExpandedRepeats] = useState<Record<number, boolean>>({})
   const [readMap, setReadMap] = useState<Record<string, string>>(loadReadMap)
 
   const threadStorageId =
@@ -161,7 +167,15 @@ export function MessagesView() {
         activeThread.kind === 'dm' &&
         latestChatEvent.peer_prefix === activeThread.peer_prefix)
     if (matches) {
-      setMessages((prev) => (prev.some((m) => m.id === latestChatEvent.id) ? prev : [...prev, latestChatEvent]))
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === latestChatEvent.id)
+        if (idx >= 0) {
+          const next = [...prev]
+          next[idx] = latestChatEvent
+          return next
+        }
+        return [...prev, latestChatEvent]
+      })
       markThreadRead(threadStorageId, latestChatEvent.timestamp)
     }
   }, [latestChatEvent, activeThread, markThreadRead, threadStorageId])
@@ -695,6 +709,91 @@ export function MessagesView() {
                   <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">
                     {renderTextWithMentions(m.text, selfName)}
                   </div>
+
+                  {/* Outbound Delivery & Flood Repeat Echoes (like MeshCore One) */}
+                  {out && (() => {
+                    const repeatCount = m.repeat_count ?? m.repeats?.length ?? 0
+                    const repeats = m.repeats ?? []
+                    const isExpanded = Boolean(expandedRepeats[m.id])
+                    return (
+                      <div className="mt-1.5">
+                        <div className="flex flex-wrap items-center justify-end gap-2 text-[10px]">
+                          {m.kind === 'dm' && (
+                            <span
+                              className={`inline-flex items-center gap-1 font-medium ${
+                                m.acked ? 'text-emerald-300' : 'text-slate-400'
+                              }`}
+                            >
+                              {m.acked ? <CheckCheck className="h-3 w-3" /> : <Check className="h-3 w-3" />}
+                              {m.acked ? 'Delivered' : 'Sent'}
+                            </span>
+                          )}
+                          {repeatCount > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedRepeats((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                              }
+                              className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 cursor-pointer"
+                              title="Show heard flood repeats"
+                            >
+                              <Radio className="h-2.5 w-2.5" />
+                              <span>
+                                Heard {repeatCount} {repeatCount === 1 ? 'repeat' : 'repeats'}
+                              </span>
+                              {repeats.length > 0 &&
+                                (isExpanded ? (
+                                  <ChevronUp className="h-2.5 w-2.5" />
+                                ) : (
+                                  <ChevronDown className="h-2.5 w-2.5" />
+                                ))}
+                            </button>
+                          ) : (
+                            m.kind === 'channel' && (
+                              <span className="inline-flex items-center gap-1 text-slate-400/80">
+                                <Check className="h-3 w-3" />
+                                Sent
+                              </span>
+                            )
+                          )}
+                        </div>
+                        {isExpanded && repeats.length > 0 && (
+                          <div className="mt-1.5 space-y-1 rounded-xl border border-sky-400/20 bg-[#090d14]/65 px-2.5 py-2 text-[10px] text-slate-300">
+                            {repeats.map((rep, rIdx) => {
+                              const hopLabels =
+                                rep.hop_names && rep.hop_names.length > 0
+                                  ? rep.hop_names
+                                  : rep.hops.map((h) => h.toUpperCase())
+                              return (
+                                <div
+                                  key={`${rep.timestamp}-${rIdx}`}
+                                  className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-b border-slate-800/70 pb-1 last:border-b-0 last:pb-0"
+                                >
+                                  <div className="flex min-w-0 items-center gap-1.5">
+                                    <span className="font-mono text-emerald-400/90">#{rIdx + 1}</span>
+                                    <span className="font-mono text-slate-400">{rep.path_len}h</span>
+                                    <span className="truncate text-slate-200">
+                                      {hopLabels.length > 0 ? hopLabels.join(' → ') : 'flood echo'}
+                                    </span>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5 font-mono text-slate-400">
+                                    {rep.snr != null && (
+                                      <span>
+                                        {rep.snr > 0 ? '+' : ''}
+                                        {rep.snr.toFixed(1)}dB
+                                      </span>
+                                    )}
+                                    {rep.rssi != null && <span>{rep.rssi}dBm</span>}
+                                    <span className="text-slate-500">{formatLocalTime(rep.timestamp)}</span>
+                                  </div>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })()}
 
                   {/* Collapsed Emoji Reaction Chips */}
                   {msgReactions && msgReactions.size > 0 && (

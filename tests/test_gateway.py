@@ -961,3 +961,151 @@ def test_ble_disconnect_callback_does_not_deadlock_dispatcher_task():
         assert old_task.done()
 
     asyncio.run(_run())
+
+
+def test_outbound_channel_and_dm_flood_repeat_tracking(tmp_path):
+    """Verify outbound channel & flood-DM messages count heard repeater echoes and publish updates."""
+    import asyncio
+    from mesh_gateway.db import Database
+    from mesh_gateway.dispatcher import CommandDispatcher
+    from mesh_gateway.plugins import PluginManager
+    from mesh_gateway.transport import IncomingRfPacket
+
+    async def _run():
+        db = Database(tmp_path / "mesh.db")
+        pm = PluginManager(tmp_path / "plugins")
+        disp = CommandDispatcher(db, pm)
+
+        # Seed a known repeater node so hop names resolve
+        db.upsert_node(
+            public_key="b49f" + "11" * 30,
+            name="OakHill-Rep",
+            node_type=2,
+        )
+
+        # Stub transport to succeed without real hardware
+        class StubTransport:
+            is_connected = True
+
+            async def get_channels(self):
+                return [{"channel_idx": 0, "name": "Public"}]
+
+            async def send_channel_message(self, channel_idx, text):
+                return {"channel_idx": channel_idx, "text": text}
+
+            async def send_message(self, destination_key, text, **kwargs):
+                return {"destination": destination_key, "text": text, "acked": True}
+
+            def get_status(self):
+                return {
+                    "connected": True,
+                    "self_info": {
+                        "name": "twotxpanda",
+                        "public_key": "7ac1" + "22" * 30,
+                    },
+                }
+
+        disp.transport_manager.transport = StubTransport()  # type: ignore[assignment]
+        q = disp.events.subscribe()
+
+        # 1. Send channel message
+        res = await disp.send_channel_message(0, "hello mesh")
+        msg_id = res["message"]["id"]
+        assert res["message"]["repeat_count"] == 0
+        assert res["message"]["repeats"] == []
+
+        # 2. Simulate two flood repeats heard back via RX_LOG_DATA
+        await disp.handle_rf_packet(
+            IncomingRfPacket(
+                recv_time=1700000001,
+                route_type="FLOOD",
+                payload_type="GRP_TXT",
+                snr=4.25,
+                rssi=-108,
+                path_len=1,
+                path_hash_size=2,
+                path="b49f",
+                payload_length=48,
+                channel_name="Public",
+                pkt_hash=0x12345678,
+                message_text="twotxpanda: hello mesh",
+            )
+        )
+        await disp.handle_rf_packet(
+            IncomingRfPacket(
+                recv_time=1700000002,
+                route_type="FLOOD",
+                payload_type="GRP_TXT",
+                snr=1.5,
+                rssi=-114,
+                path_len=2,
+                path_hash_size=2,
+                path="b49f647c",
+                payload_length=50,
+                channel_name="Public",
+                pkt_hash=0x12345678,
+                message_text="twotxpanda: hello mesh",
+            )
+        )
+
+        # Unrelated channel message must not increment repeat_count
+        await disp.handle_rf_packet(
+            IncomingRfPacket(
+                recv_time=1700000003,
+                route_type="FLOOD",
+                payload_type="GRP_TXT",
+                snr=2.0,
+                rssi=-112,
+                path_len=1,
+                path_hash_size=2,
+                path="b49f",
+                payload_length=48,
+                channel_name="Public",
+                pkt_hash=0x99999999,
+                message_text="SomeoneElse: hi",
+            )
+        )
+
+        msgs = db.list_messages(kind="channel", channel_idx=0)
+        assert len(msgs) == 1
+        assert msgs[0]["id"] == msg_id
+        assert msgs[0]["repeat_count"] == 2
+        assert len(msgs[0]["repeats"]) == 2
+        assert msgs[0]["repeats"][0]["hop_names"] == ["OakHill-Rep"]
+        assert msgs[0]["repeats"][1]["hop_names"] == ["OakHill-Rep", "647C"]
+
+        # Verify SSE chat_message_update events were published
+        evts = []
+        while not q.empty():
+            evts.append(q.get_nowait())
+        updates = [e for e in evts if e["type"] == "chat_message_update"]
+        assert len(updates) == 2
+        assert updates[-1]["data"]["repeat_count"] == 2
+
+        # 3. Verify flood-routed outbound DM also tracks repeats and acked
+        dm_res = await disp.send_manual_dm("3d1c" + "aa" * 30, "ping test")
+        assert dm_res["message"]["acked"] is True
+        await disp.handle_rf_packet(
+            IncomingRfPacket(
+                recv_time=1700000010,
+                route_type="FLOOD",
+                payload_type="TEXT_MSG",
+                snr=3.0,
+                rssi=-110,
+                path_len=1,
+                path_hash_size=2,
+                path="b49f",
+                payload_length=42,
+                pkt_hash=0xABCDEF01,
+                dst_hash="3d",
+                src_hash="7a",
+            )
+        )
+        dms = db.list_messages(kind="dm", peer_key="3d1c" + "aa" * 30)
+        assert len(dms) == 1
+        assert dms[0]["repeat_count"] == 1
+        assert dms[0]["acked"] is True
+
+        db.close()
+
+    asyncio.run(_run())

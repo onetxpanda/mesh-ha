@@ -71,6 +71,11 @@ class IncomingRfPacket:
     origin_name: str | None = None
     origin_type: int | None = None
     channel_name: str | None = None
+    pkt_hash: int | None = None
+    message_text: str | None = None
+    sender_timestamp: int | None = None
+    dst_hash: str | None = None
+    src_hash: str | None = None
 
 
 MessageCallback = Callable[[IncomingMessage], Awaitable[dict[str, Any] | None]]
@@ -413,6 +418,11 @@ class MeshCoreTransport(BaseMeshTransport):
         try:
             mc = await self._create_meshcore_client()
             mc.auto_update_contacts = True
+            if hasattr(mc, "set_decrypt_channel_logs"):
+                try:
+                    mc.set_decrypt_channel_logs(True)
+                except Exception:
+                    logger.debug("Could not enable channel log decryption", exc_info=True)
             self._mc = mc
 
             try:
@@ -868,6 +878,14 @@ class MeshCoreTransport(BaseMeshTransport):
                 logger.exception("Error recording RF advert discovery")
 
         if self._on_rf_packet:
+            pkt_payload = data.get("pkt_payload")
+            dst_hash: str | None = None
+            src_hash: str | None = None
+            if payload_type.upper() == "TEXT_MSG" and isinstance(pkt_payload, (bytes, bytearray)) and len(pkt_payload) >= 2:
+                dst_hash = f"{pkt_payload[0]:02x}"
+                src_hash = f"{pkt_payload[1]:02x}"
+            pkt_hash_val = data.get("pkt_hash")
+            sender_ts_val = data.get("sender_timestamp")
             pkt = IncomingRfPacket(
                 recv_time=recv_time,
                 route_type=route_type,
@@ -882,6 +900,11 @@ class MeshCoreTransport(BaseMeshTransport):
                 origin_name=adv_name,
                 origin_type=adv_type,
                 channel_name=str(data.get("chan_name") or "") or None,
+                pkt_hash=int(pkt_hash_val) if pkt_hash_val is not None else None,
+                message_text=str(data.get("message") or "") or None,
+                sender_timestamp=int(sender_ts_val) if sender_ts_val is not None else None,
+                dst_hash=dst_hash,
+                src_hash=src_hash,
             )
             try:
                 await self._on_rf_packet(pkt)

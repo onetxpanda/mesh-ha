@@ -401,6 +401,16 @@ export function GatewayProvider({ children }: { children: React.ReactNode }) {
         }
       })
 
+      stream.addEventListener('chat_message_update', (e) => {
+        touch()
+        try {
+          const msg: ChatMessage = JSON.parse((e as MessageEvent).data)
+          setLatestChatEvent(msg)
+        } catch {
+          /* noop */
+        }
+      })
+
       stream.addEventListener('node_update', (e) => {
         touch()
         try {
